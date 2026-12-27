@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod socks5;
+pub mod tproxy;
 
 use std::sync::Arc;
 

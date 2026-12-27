@@ -1364,13 +1364,24 @@ impl Core {
         self.sniffer.protocol_for(target.port)
     }
 
-    /// 处理一个已建立入站握手的客户端连接。
+    /// 处理一个已建立入站握手的客户端连接（mixed 入站）。
     pub async fn handle(&self, target: Target, client: TcpStream) -> anyhow::Result<()> {
+        self.handle_inbound(target, client, "Mixed", self.mixed_port).await
+    }
+
+    /// 同 handle，入站名/端口可指定（TProxy 等透明入站用）。
+    pub async fn handle_inbound(
+        &self,
+        target: Target,
+        client: TcpStream,
+        inbound: &str,
+        in_port: u16,
+    ) -> anyhow::Result<()> {
         let src_ip = client.peer_addr().ok().map(|a| a.ip());
         let mut meta = ConnMeta {
             src_ip,
-            in_port: Some(self.mixed_port),
-            inbound: Some("Mixed".to_string()),
+            in_port: Some(in_port),
+            inbound: Some(inbound.to_string()),
             ..Default::default()
         };
         // IP 直连时 peek 首包嗅探域名（不消费字节，转发不受影响）。

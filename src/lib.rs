@@ -9,6 +9,7 @@ pub mod config;
 pub mod controller;
 pub mod core;
 pub mod dns;
+pub mod ebpf;
 pub mod inbound;
 pub mod logs;
 pub mod net;
@@ -50,6 +51,39 @@ async fn bind_listener(
         }
     }
     Ok(tokio::net::TcpListener::bind((bind_host, port)).await?)
+}
+
+
+/// TProxy + eBPF 接线：tproxy-port>0 起透明入站；ebpf.enable 或
+/// tun.stack=ebpf 时加载 eBPF 重定向（失败只告警，需要 root）。
+fn spawn_tproxy_ebpf(
+    cfg: &config::Config,
+    core: Arc<core::Core>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let tun_ebpf = cfg
+        .tun
+        .as_ref()
+        .map(|t| t.enable && t.stack.as_deref() == Some("ebpf"))
+        .unwrap_or(false);
+    let ebpf_on = cfg.ebpf.enable || tun_ebpf;
+    let tproxy_port = if cfg.tproxy_port > 0 {
+        cfg.tproxy_port
+    } else if ebpf_on {
+        7893
+    } else {
+        0
+    };
+    if tproxy_port == 0 {
+        return;
+    }
+    let ipv6 = cfg.ipv6;
+    tokio::spawn(inbound::tproxy::serve(tproxy_port, ipv6, core, shutdown));
+    if ebpf_on {
+        if let Err(e) = ebpf::start(&cfg.ebpf, tproxy_port) {
+            tracing::warn!("eBPF redirect start failed: {e:#}（需要 root + cgroup v2）");
+        }
+    }
 }
 
 /// 周期把分配器空闲页还给系统：长跑峰值 RSS 不回落是内存虚高主因之一。
@@ -190,6 +224,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
         } else {
             None
         };
+        let cfg_for_tproxy = cfg.clone();
         let core = Arc::new(core::Core::new(cfg, dns_state));
         if let Some(state) = &core.dns_state {
             state.set_core(Arc::downgrade(&core));
@@ -210,6 +245,8 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
                 tracing::warn!("inbound stopped: {e:#}");
             }
         });
+
+        spawn_tproxy_ebpf(&cfg_for_tproxy, core.clone(), shutdown.subscribe());
 
         if let Some(fd) = tun_fd {
             let (tun_tx, tun_rx) = watch::channel(false);
@@ -247,12 +284,14 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     } else {
         None
     };
+    let cfg_for_tproxy = cfg.clone();
     let core = Arc::new(core::Core::new(cfg, dns_state));
     if let Some(state) = &core.dns_state {
         state.set_core(Arc::downgrade(&core));
     }
 
     let (shutdown, rx) = watch::channel(false);
+    let tproxy_rx = shutdown.subscribe();
     let rt_clone = rt.clone();
     let core_clone = core.clone();
     let thread = std::thread::spawn(move || {
@@ -266,6 +305,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
                 }
             };
             tracing::info!("dance-rs listening on {bind_host}:{port} (ipv6={ipv6})");
+            spawn_tproxy_ebpf(&cfg_for_tproxy, core_clone.clone(), tproxy_rx);
             if let Err(e) = inbound::serve_with_shutdown(listener, core_clone, rx).await {
                 tracing::warn!("inbound stopped: {e:#}");
             }
@@ -296,6 +336,7 @@ fn attach_tun_inner(fd: i32) -> anyhow::Result<()> {
 }
 
 fn stop_inner() {
+    ebpf::stop();
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = state.shutdown.send(true);
         if let Some(tun_tx) = state.tun_shutdown {
@@ -325,11 +366,14 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
         };
         let listener = bind_listener(bind_host, port, ipv6).await?;
         tracing::info!("dance-rs listening on {bind_host}:{port} (mode={mode}, ipv6={ipv6})");
+        let cfg_for_tproxy = cfg.clone();
         let core = Arc::new(core::Core::new(cfg, dns_state));
         if let Some(state) = &core.dns_state {
             state.set_core(Arc::downgrade(&core));
         }
         core.spawn_health_checks();
+        let (_tx, rx) = watch::channel(false);
+        spawn_tproxy_ebpf(&cfg_for_tproxy, core.clone(), rx);
         inbound::serve(listener, core).await
     })
 }

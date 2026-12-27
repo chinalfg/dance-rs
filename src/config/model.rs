@@ -67,9 +67,13 @@ pub struct Config {
     /// 域名嗅探配置（sniffer 段）。
     #[serde(default)]
     pub sniffer: SnifferConfig,
-    /// tproxy 入站端口（仅存取回显，入站实现不在本路）。
+    /// tproxy 透明代理入站端口（0=不启用；需 root/CAP_NET_ADMIN + iptables TPROXY
+    /// 或 eBPF 重定向把流量送进来）。
     #[serde(alias = "tproxy-port", default)]
     pub tproxy_port: u16,
+    /// eBPF 重定向配置（cgroup sock_addr 钩子改写目标到 tproxy 端口，需 root）。
+    #[serde(default)]
+    pub ebpf: EbpfConfig,
     /// find-process-mode（always/strict/off，仅存取回显）。
     #[serde(alias = "find-process-mode", default)]
     pub find_process_mode: Option<String>,
@@ -177,6 +181,25 @@ pub struct TunConfig {
     pub auto_redirect: bool,
     #[serde(alias = "auto-detect-interface", default)]
     pub auto_detect_interface: bool,
+}
+
+/// eBPF 重定向配置（`ebpf:` 段）。
+///
+/// 启用后加载 cgroup connect/sendmsg/recvmsg 程序，把本机出站 TCP/UDP
+/// 目标改写到 127.0.0.1/[::1]:tproxy-port（tproxy-port 为 0 时默认 7893），
+/// 原始目标存 map 供 TProxy 入站查回。需要 root（CAP_BPF + CAP_SYS_ADMIN）
+/// 与 cgroup v2；自身进程与 bypass-uid 自动跳过防回环。
+/// 也可由 `tun: { enable: true, stack: ebpf }` 触发（等价 enable=true）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EbpfConfig {
+    pub enable: bool,
+    /// cgroup v2 挂载路径（程序挂到该 cgroup，覆盖其下全部进程）。
+    #[serde(alias = "cgroup-path", default)]
+    pub cgroup_path: Option<String>,
+    /// 跳过重定向的 uid（如内核以 root 运行时填 0 防其它 root 进程回环）。
+    #[serde(alias = "bypass-uid", default)]
+    pub bypass_uid: Option<u32>,
 }
 
 /// 域名嗅探配置（`sniffer:` 段，Clash 语法子集）。
@@ -423,6 +446,7 @@ impl Default for Config {
             tun: None,
             sniffer: SnifferConfig::default(),
             tproxy_port: 0,
+            ebpf: EbpfConfig::default(),
             find_process_mode: None,
             unified_delay: false,
             tcp_concurrent: false,
