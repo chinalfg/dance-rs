@@ -329,6 +329,11 @@ struct SharedState {
     base_names: HashSet<String>,
     base_dialers: HashMap<String, String>,
     groups: HashMap<String, ProxyGroup>,
+    /// 配置内代理组顺序（GLOBAL 成员排序用，HashMap 本身无序）。
+    group_order: Vec<String>,
+    /// GLOBAL 是否为内核合成组（配置未定义时）；合成组成员动态展开为
+    /// 全部代理组 + 全部节点（含 DIRECT），与 mihomo 语义一致。
+    global_synthetic: bool,
     provider_order: Vec<String>,
     stopped: AtomicBool,
     /// store-selected 待恢复选择：成员来自尚未后台填充的 provider 时暂存，
@@ -381,11 +386,23 @@ impl SharedState {
             provider_order: &self.provider_order,
             base_names: &self.base_names,
         };
-        let expanded: HashMap<String, Vec<String>> = self
+        let mut expanded: HashMap<String, Vec<String>> = self
             .groups
             .iter()
             .map(|(name, group)| (name.clone(), expand_members(group, &inputs)))
             .collect();
+        if self.global_synthetic {
+            // GLOBAL 成员：全部代理组（配置顺序）+ 全部节点（含 DIRECT，
+            // provider 节点填充后随 rebuild 自动进来），去重且不含自身。
+            let mut members: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for name in self.group_order.iter().chain(order.iter()) {
+                if name != "GLOBAL" && seen.insert(name.clone()) {
+                    members.push(name.clone());
+                }
+            }
+            expanded.insert("GLOBAL".to_string(), members);
+        }
         if let Ok(mut guard) = self.proxies.write() {
             *guard = proxies;
         }
@@ -900,11 +917,40 @@ impl Core {
             );
             base_order.push("DIRECT".to_string());
         }
-        let groups: HashMap<String, ProxyGroup> = cfg
+        let mut group_order: Vec<String> = Vec::new();
+        for g in &cfg.proxy_groups {
+            let name = g.name().to_string();
+            if !group_order.contains(&name) {
+                group_order.push(name);
+            }
+        }
+        let mut groups: HashMap<String, ProxyGroup> = cfg
             .proxy_groups
             .iter()
             .map(|g| (g.name().to_string(), g.clone()))
             .collect();
+        // GLOBAL 组：配置未定义（且没有同名节点）时内核合成一个 Selector，
+        // 全局模式走它的选中项，代理页也能直接选节点（mihomo 同款语义）。
+        // 此前全局模式是随便挑 HashMap 里第一个组，用户无从选择。
+        let global_synthetic = !groups.contains_key("GLOBAL") && !base_proxies.contains_key("GLOBAL");
+        if global_synthetic {
+            groups.insert(
+                "GLOBAL".to_string(),
+                ProxyGroup::Select {
+                    name: "GLOBAL".to_string(),
+                    proxies: Vec::new(),
+                    use_providers: Vec::new(),
+                    filter: None,
+                    exclude_filter: None,
+                    exclude_type: Vec::new(),
+                    icon: None,
+                    include_all: false,
+                    include_all_proxies: false,
+                    include_all_providers: false,
+                    hidden: false,
+                },
+            );
+        }
         let shared = Arc::new(SharedState {
             proxies: RwLock::new(HashMap::new()),
             order: RwLock::new(Vec::new()),
@@ -916,6 +962,8 @@ impl Core {
             base_names,
             base_dialers: cfg.dialer_proxies.clone(),
             groups,
+            group_order,
+            global_synthetic,
             provider_order: provider_order.clone(),
             stopped: AtomicBool::new(false),
             pending_selected: RwLock::new(HashMap::new()),
@@ -1158,13 +1206,8 @@ impl Core {
                 },
             )
         } else if mode.eq_ignore_ascii_case("global") {
-            let name = self
-                .shared
-                .groups
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| "DIRECT".to_string());
+            // 全局模式走 GLOBAL 组选中项（配置未定义时内核已合成，见 Core::new）。
+            let name = "GLOBAL".to_string();
             (
                 name.clone(),
                 crate::router::RuleHit {
@@ -1962,6 +2005,60 @@ rules:
         }
         assert_eq!(core.proxies_json()["proxies"]["G"]["now"], json!("Slow-1"));
         drop(core);
+    }
+
+#[tokio::test]
+    async fn global_group_synthesized_and_used_in_global_mode() {
+        // 配置未定义 GLOBAL：内核合成 Selector，成员=全部组+全部节点+DIRECT，
+        // 全局模式走 GLOBAL 选中项（此前随便挑第一个组、代理页无 GLOBAL）。
+        let yaml = r#"
+mode: global
+proxies:
+  - { name: A, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: B, type: ss, server: 2.2.2.2, port: 8388, cipher: aes-256-gcm, password: p }
+proxy-groups:
+  - { name: G, type: select, proxies: [A, B] }
+rules:
+  - MATCH,DIRECT
+"#;
+        let core = Core::new(Config::from_str(yaml).unwrap(), None);
+        let proxies = core.proxies_json();
+        let global = &proxies["proxies"]["GLOBAL"];
+        assert_eq!(global["type"], "Selector");
+        assert_eq!(global["all"], json!(["G", "A", "B", "DIRECT"]));
+        // 默认选中首个组 G（G 默认选 A）。
+        assert_eq!(global["now"], "G");
+        // 代理页选 B 后，全局模式解析到 B，不再受规则 MATCH,DIRECT 影响。
+        assert!(core.select_group("GLOBAL", "B"));
+        assert_eq!(core.proxies_json()["proxies"]["GLOBAL"]["now"], "B");
+        let target = Target { host: "example.com".into(), port: 443 };
+        let resolved = core.select_resolved(&target, &ConnMeta::default()).await.unwrap();
+        assert_eq!(resolved.representative().map(|p| p.name()), Some("B"));
+        // 选组 G 时跟随 G 的选中项。
+        assert!(core.select_group("G", "A"));
+        assert!(core.select_group("GLOBAL", "G"));
+        let resolved = core.select_resolved(&target, &ConnMeta::default()).await.unwrap();
+        assert_eq!(resolved.representative().map(|p| p.name()), Some("A"));
+        // 不存在的成员拒绝。
+        assert!(!core.select_group("GLOBAL", "NOPE"));
+    }
+
+    #[test]
+    fn user_defined_global_group_kept() {
+        // 配置自己定义了 GLOBAL 时不合成覆盖，成员按配置走。
+        let yaml = r#"
+proxies:
+  - { name: A, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: p }
+proxy-groups:
+  - { name: GLOBAL, type: select, proxies: [A, DIRECT] }
+rules:
+  - MATCH,GLOBAL
+"#;
+        let core = Core::new(Config::from_str(yaml).unwrap(), None);
+        assert_eq!(
+            core.proxies_json()["proxies"]["GLOBAL"]["all"],
+            json!(["A", "DIRECT"])
+        );
     }
 
     #[test]
