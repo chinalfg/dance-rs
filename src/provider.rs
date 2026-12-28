@@ -218,7 +218,27 @@ enum Seg {
 /// - `(select(.network == "ws") | .["ws-opts"].headers.Host) = .servername`
 /// - `(select(.type == "cns") | .headers.Host) = .servername`
 /// - select 条件支持 `==` / `!=`，多条件以 `and` / `or` 连接。
+/// - 多个赋值以顶层 `|` 串联（jq 管道语义，依次生效、后段能看到前段
+///   改完的值），如 `.servername = "v.qq.com" | .sni = .servername | ...`；
+///   select 括号内的 `|` 不切分。
 pub fn apply_override_expr(node: &mut Value, expr: &str) -> Result<(), String> {
+    let segments = split_top_level_all(expr.trim().trim_end_matches(';').trim(), '|');
+    if segments.len() > 1 {
+        // 先全段校验都有赋值，避免改一半才报错留下半成品节点。
+        for seg in &segments {
+            if find_assignment(seg).is_none() {
+                return Err(format!("no assignment in segment {seg:?} of {expr:?}"));
+            }
+        }
+        for seg in &segments {
+            apply_override_expr_one(node, seg)?;
+        }
+        return Ok(());
+    }
+    apply_override_expr_one(node, expr)
+}
+
+fn apply_override_expr_one(node: &mut Value, expr: &str) -> Result<(), String> {
     let expr = expr.trim().trim_end_matches(';').trim();
     let eq = find_assignment(expr).ok_or_else(|| format!("no assignment in {expr:?}"))?;
     let (left, right) = (&expr[..eq], expr[eq + 1..].trim());
@@ -732,11 +752,17 @@ where
 
 /// 直连下载（reqwest blocking，独立线程）。
 pub fn fetch_http_direct(cfg: &ProxyProviderConfig) -> Result<String, String> {
+    fetch_http_direct_bytes(cfg).map(|b| String::from_utf8_lossy(&b).to_string())
+}
+
+/// 同 fetch_http_direct，但保留原始字节（rule-provider 的 mrs 二进制下载用）。
+pub fn fetch_http_direct_bytes(cfg: &ProxyProviderConfig) -> Result<Vec<u8>, String> {
     let cfg = cfg.clone();
     run_fetch_thread(move || {
         let url = cfg
             .url
             .clone()
+            .filter(|u| !u.trim().is_empty())
             .ok_or_else(|| "http provider has no url".to_string())?;
         let client = reqwest::blocking::Client::builder()
             .timeout(FETCH_TIMEOUT)
@@ -759,7 +785,9 @@ pub fn fetch_http_direct(cfg: &ProxyProviderConfig) -> Result<String, String> {
         if !resp.status().is_success() {
             return Err(format!("provider fetch http {}", resp.status()));
         }
-        resp.text().map_err(|e| format!("provider read failed: {e}"))
+        resp.bytes()
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("provider read failed: {e}"))
     })
 }
 
@@ -791,6 +819,7 @@ async fn fetch_via_async(cfg: &ProxyProviderConfig, via: &Resolved) -> Result<Ve
     let mut url = cfg
         .url
         .clone()
+        .filter(|u| !u.trim().is_empty())
         .ok_or_else(|| "http provider has no url".to_string())?;
     for _ in 0..=5 {
         let parsed = parse_url(&url)?;
@@ -1123,6 +1152,41 @@ mod tests {
                 .and_then(|h| h.get("Host"))
                 .and_then(|v| v.as_str()),
             Some("keep.example.com")
+        );
+    }
+
+    #[test]
+    fn override_expr_chained_pipe_assignments() {
+        // 用户配置里的混淆覆写：一条 override-expr 串 6 个赋值。
+        let expr = ".servername = \"v.qq.com\" | .sni = .servername | \
+            (select(.network == \"ws\") | .[\"ws-opts\"].headers.Host) = .servername | \
+            (select(.network == \"http\") | .[\"http-opts\"].headers.Host) = [.servername] | \
+            (select(.network == \"h2\") | .[\"h2-opts\"].headers.Host) = [.servername] | \
+            (select(.network == \"xhttp\") | .[\"xhttp-opts\"].headers.Host) = .servername | \
+            (select(.type == \"cns\") | .headers.Host) = .servername";
+        let mut n = node(
+            "name: a\ntype: vmess\nnetwork: ws\nservername: old.example.com\nws-opts:\n  path: /ws\n",
+        );
+        apply_override_expr(&mut n, expr).unwrap();
+        assert_eq!(n.get("servername").and_then(|v| v.as_str()), Some("v.qq.com"));
+        assert_eq!(n.get("sni").and_then(|v| v.as_str()), Some("v.qq.com"));
+        assert_eq!(
+            n.get("ws-opts")
+                .and_then(|w| w.get("headers"))
+                .and_then(|h| h.get("Host"))
+                .and_then(|v| v.as_str()),
+            Some("v.qq.com")
+        );
+        assert!(n.get("http-opts").is_none());
+        assert!(n.get("headers").is_none());
+
+        let mut n = node("name: b\ntype: cns\nnetwork: tcp\n");
+        apply_override_expr(&mut n, expr).unwrap();
+        assert_eq!(
+            n.get("headers")
+                .and_then(|h| h.get("Host"))
+                .and_then(|v| v.as_str()),
+            Some("v.qq.com")
         );
     }
 

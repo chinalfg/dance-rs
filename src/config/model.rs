@@ -2251,23 +2251,40 @@ pub fn split_top_level(s: &str) -> Vec<String> {
     parts
 }
 
+/// 剥掉一层外括号，仅当首尾括号确实配对时（`(A),(B)` 这种首尾
+/// 属于不同子规则的不能剥）。
+fn strip_outer_parens(s: &str) -> &str {
+    let s = s.trim();
+    if !(s.starts_with('(') && s.ends_with(')')) {
+        return s;
+    }
+    let mut depth = 0i32;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i != s.len() - 1 {
+                    return s;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
 /// 解析逻辑规则 payload：`((DOMAIN,x),(DST-PORT,443))` -> 子规则列表（可嵌套）。
+/// 也兼容少一层外括号的写法 `(DOMAIN,x),(DST-PORT,443)`。
 fn parse_sub_rules(payload: &str) -> Vec<Rule> {
-    let inner = payload
-        .trim()
-        .strip_prefix('(')
-        .and_then(|p| p.strip_suffix(')'))
-        .unwrap_or(payload);
+    let inner = strip_outer_parens(payload);
     split_top_level(inner)
         .iter()
-        .filter_map(|part| {
-            let part = part
-                .trim()
-                .strip_prefix('(')
-                .and_then(|p| p.strip_suffix(')'))
-                .unwrap_or(part.trim());
-            part.parse::<Rule>().ok()
-        })
+        .filter_map(|part| strip_outer_parens(part).parse::<Rule>().ok())
         .collect()
 }
 
@@ -2317,6 +2334,22 @@ impl FromStr for Rule {
         // MATCH 规则为两字段（MATCH,TARGET）；其余为三字段（TYPE,PAYLOAD,TARGET）。
         let (payload, target) = if kind == RuleKind::Match {
             (String::new(), second)
+        } else if matches!(kind, RuleKind::And | RuleKind::Or | RuleKind::Not)
+            && parts.len() > 2
+        {
+            // 逻辑规则兼容少一层外括号的写法：
+            // `AND,(NETWORK,UDP),(OR,(DST-PORT,443),(RULE-SET,x)),REJECT`
+            // 顶层切分后子规则占多个字段，末字段（不以 '(' 开头）才是目标；
+            // 嵌套在子规则里时没有目标字段，全部字段都是子规则。
+            let mut fields = &parts[1..];
+            let mut target = "DIRECT".to_string();
+            if let Some((last, rest)) = fields.split_last() {
+                if !last.trim_start().starts_with('(') && !rest.is_empty() {
+                    target = last.clone();
+                    fields = rest;
+                }
+            }
+            (fields.join(","), target)
         } else {
             let target = if third.is_empty() {
                 "DIRECT".to_string()
@@ -2752,6 +2785,39 @@ rules:
         assert_eq!(r.kind, RuleKind::IpCidr);
         assert_eq!(r.target, "DIRECT");
         assert!(r.cidr.is_some());
+    }
+
+    #[test]
+    fn parse_logic_rules_without_outer_parens() {
+        // 用户配置原样：AND 少一层外括号，内嵌 OR 也少一层。
+        let r: Rule =
+            "AND,(NETWORK,UDP),(OR,(DST-PORT,443/3478/5349/19302),(RULE-SET,本机地址)),REJECT"
+                .parse()
+                .unwrap();
+        assert_eq!(r.kind, RuleKind::And);
+        assert_eq!(r.target, "REJECT");
+        assert_eq!(r.sub_rules.len(), 2, "{:?}", r.sub_rules);
+        assert_eq!(r.sub_rules[0].kind, RuleKind::Network);
+        assert_eq!(r.sub_rules[0].payload, "UDP");
+        assert_eq!(r.sub_rules[1].kind, RuleKind::Or);
+        assert_eq!(r.sub_rules[1].sub_rules.len(), 2);
+        assert_eq!(r.sub_rules[1].sub_rules[0].kind, RuleKind::DstPort);
+        assert!(r.sub_rules[1].sub_rules[0].port_matches(3478));
+        assert_eq!(r.sub_rules[1].sub_rules[1].kind, RuleKind::RuleSet);
+        assert_eq!(r.sub_rules[1].sub_rules[1].payload, "本机地址");
+
+        let r: Rule = "AND,(NETWORK,UDP),(PROCESS-NAME-REGEX,(com.tencent.tmgp.sgame)|(com.tencent.tmgp.cf)),游戏UDP"
+            .parse()
+            .unwrap();
+        assert_eq!(r.kind, RuleKind::And);
+        assert_eq!(r.target, "游戏UDP");
+        assert_eq!(r.sub_rules.len(), 2);
+        assert_eq!(r.sub_rules[1].kind, RuleKind::ProcessNameRegex);
+
+        // 标准双括号写法不受影响。
+        let r: Rule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".parse().unwrap();
+        assert_eq!(r.target, "REJECT");
+        assert_eq!(r.sub_rules.len(), 2);
     }
 
     #[test]

@@ -623,13 +623,31 @@ fn load_provider_once(
         "http" => {
             let text = match pcfg.proxy.as_deref().filter(|p| !p.is_empty()) {
                 Some(via_name) => {
+                    // 经组下载死循环兜底：下载组默认选中的子组可能还是空的
+                    // （节点正等这批 provider 拉下来填充，如「订阅更新」→
+                    // 「国外出口」→ 空的「香港」组），resolve 直接失败；
+                    // 或组里节点暂时连不上。两种情况都改直连下载一次，
+                    // 否则 provider 永远拉不到、组永远空、全机没网。
                     let sel = selected.read().map(|s| s.clone()).unwrap_or_default();
-                    let resolved = shared
+                    let via_result = shared
                         .resolve_name(via_name, &sel, None, "", &[])
                         .map_err(|e| {
-                            format!("provider {name} download proxy {via_name} resolve failed: {e:#}")
-                        })?;
-                    crate::provider::fetch_http_via(pcfg, resolved)?
+                            format!("download proxy {via_name} resolve failed: {e:#}")
+                        })
+                        .and_then(|resolved| crate::provider::fetch_http_via(pcfg, resolved));
+                    match via_result {
+                        Ok(text) => text,
+                        Err(e) => {
+                            tracing::warn!(
+                                "provider {name} {e}; falling back to direct download"
+                            );
+                            crate::provider::fetch_http_direct(pcfg).map_err(|de| {
+                                format!(
+                                    "provider {name} {e}; direct download also failed: {de}"
+                                )
+                            })?
+                        }
+                    }
                 }
                 None => crate::provider::fetch_http_direct(pcfg)?,
             };
@@ -674,6 +692,17 @@ fn load_provider_local(
                     return (ProviderState::new(name, pcfg, load), true, false);
                 }
             }
+        }
+        if pcfg.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            // url 没填（如配置里 `url:` 留空待填）：明确报出来，
+            // 不要后台反复拉一个不存在的地址。
+            tracing::warn!("provider {name} http type has no url, skipped");
+            warnings.push(format!("provider「{name}」未填写 url，已跳过"));
+            return (
+                ProviderState::new(name, pcfg, crate::provider::ProviderLoad::default()),
+                false,
+                false,
+            );
         }
         tracing::info!("provider {name} has no usable cache, fetching in background");
         return (
@@ -724,7 +753,9 @@ fn spawn_provider_threads(
     background_refresh: bool,
 ) {
     let is_inline = pcfg.kind.eq_ignore_ascii_case("inline");
-    if !is_inline && (background_refresh || pcfg.interval > 0) {
+    let http_without_url = pcfg.kind.eq_ignore_ascii_case("http")
+        && pcfg.url.as_deref().is_none_or(|u| u.trim().is_empty());
+    if !is_inline && !http_without_url && (background_refresh || pcfg.interval > 0) {
         let shared = shared.clone();
         let selected = selected.clone();
         let name = name.clone();
@@ -1099,14 +1130,29 @@ impl Core {
                     let selected_f = selected_c.clone();
                     let fetcher: crate::router::rule_provider::ProviderFetcher =
                         Arc::new(move |url: &str, via_name: &str| {
-                            let sel =
-                                selected_f.read().map(|s| s.clone()).unwrap_or_default();
-                            let resolved =
-                                shared_f.resolve_name(via_name, &sel, None, "", &[]).ok()?;
                             let mut pcfg = crate::config::ProxyProviderConfig::default();
                             pcfg.kind = "http".to_string();
                             pcfg.url = Some(url.to_string());
-                            crate::provider::fetch_http_via_bytes(&pcfg, resolved).ok()
+                            let sel =
+                                selected_f.read().map(|s| s.clone()).unwrap_or_default();
+                            // 与 proxy-provider 同理：下载组为空/节点连不上时
+                            // 直连兜底，否则 rule-provider 要等一个 interval
+                            // （常为 24 小时）才重试，规则集一直是空的。
+                            let via_result = shared_f
+                                .resolve_name(via_name, &sel, None, "", &[])
+                                .map_err(|e| format!("{e:#}"))
+                                .and_then(|resolved| {
+                                    crate::provider::fetch_http_via_bytes(&pcfg, resolved)
+                                });
+                            match via_result {
+                                Ok(bytes) => Some(bytes),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "rule-provider download via {via_name} failed: {e}; falling back to direct"
+                                    );
+                                    crate::provider::fetch_http_direct_bytes(&pcfg).ok()
+                                }
+                            }
                         });
                     crate::router::rule_provider::spawn_rule_downloads(
                         rule_pending,
