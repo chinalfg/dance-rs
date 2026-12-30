@@ -344,18 +344,18 @@ impl DnsState {
                 _ => return,
             }
         };
-        let doc = serde_json::json!({
-            "v4": lock(&self.domain_to_ip)
-                .iter()
-                .map(|(d, ip)| (d.clone(), ip.to_string()))
-                .collect::<HashMap<_, _>>(),
-            "v6": lock(&self.v6_domain_to_ip)
-                .iter()
-                .map(|(d, ip)| (d.clone(), ip.to_string()))
-                .collect::<HashMap<_, _>>(),
-        });
+        // 流式序列化并借用原表的键：原先 `json!` 会克隆全部域名（每池最多 65536 条）
+        // 再拼成完整 String，峰值同时存在多份映射，且在 tokio 线程上同步完成。
+        let doc = PersistDoc {
+            v4: &lock(&self.domain_to_ip),
+            v6: &lock(&self.v6_domain_to_ip),
+        };
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+        let write = std::fs::File::create(&tmp).and_then(|f| {
+            serde_json::to_writer(std::io::BufWriter::new(f), &doc)
+                .map_err(std::io::Error::other)
+        });
+        if write.is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
@@ -497,6 +497,40 @@ impl DnsState {
                 (u128::from(v6) & mask6) == (base6 & mask6)
             }
         }
+    }
+}
+
+/// 把 `(域名, IP)` 迭代器序列化成 JSON 对象，IP 以文本形式输出，不产生临时 String。
+struct IpDisplay<I>(I);
+
+impl<'a, I, V> serde::Serialize for IpDisplay<I>
+where
+    I: Iterator<Item = (&'a String, &'a V)> + Clone,
+    V: std::fmt::Display + 'a,
+{
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        for (domain, ip) in self.0.clone() {
+            map.serialize_entry(domain, &ip.to_string())?;
+        }
+        map.end()
+    }
+}
+
+/// fake-ip 映射的落盘格式：`{"v4":{域名:IP},"v6":{域名:IP}}`，序列化时借用原表，不克隆键。
+struct PersistDoc<'a> {
+    v4: &'a HashMap<String, Ipv4Addr>,
+    v6: &'a HashMap<String, Ipv6Addr>,
+}
+
+impl serde::Serialize for PersistDoc<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(2))?;
+        map.serialize_entry("v4", &IpDisplay(self.v4.iter()))?;
+        map.serialize_entry("v6", &IpDisplay(self.v6.iter()))?;
+        map.end()
     }
 }
 

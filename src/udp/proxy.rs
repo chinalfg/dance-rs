@@ -19,6 +19,17 @@ use crate::udp::UdpSink;
 
 type WrapResponse = Arc<dyn Fn(&[u8], &Target) -> Vec<u8> + Send + Sync + 'static>;
 
+/// 会话退出信号（与读取事件一起放进 `select!`）。UDP 会话表的 Session 被 drop 时
+/// `stop` 的 Sender 随之 drop，`changed()` 立即返回 Err，接收任务据此退出；
+/// 否则接收任务会在流/ socket 上永久挂起，泄漏连接与缓冲。
+macro_rules! stopped {
+    ($stop:expr) => {
+        async {
+            let _ = $stop.changed().await;
+        }
+    };
+}
+
 /// 解析 `[ATYP][ADDR][PORT]`，返回 `(目标地址, 消费字节数)`。
 pub fn parse_socks_addr(buf: &[u8]) -> Option<(Target, usize)> {
     let mut off = 1;
@@ -93,11 +104,15 @@ pub fn encode_vless_udp_header(uuid: &[u8; 16], target: &Target) -> Vec<u8> {
 }
 
 /// 为选中代理创建 UDP 中继会话，返回投递出站数据报的通道。
+///
+/// `stop` 是会话退出信号：UDP 会话表移除本会话时 Sender 被 drop，各接收任务
+/// 据此退出，释放 UDP socket / 到代理服务器的连接与读缓冲。
 pub async fn spawn_proxy_session(
     proxy: Proxy,
     target: Target,
     sink: UdpSink,
     wrap_response: WrapResponse,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<mpsc::UnboundedSender<Vec<u8>>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     match proxy {
@@ -115,7 +130,14 @@ pub async fn spawn_proxy_session(
             let t = target.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
-                while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                loop {
+                    let (n, _) = tokio::select! {
+                        r = recv_udp.recv_from(&mut buf) => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        },
+                        _ = stop.changed() => break,
+                    };
                     if n < 10 {
                         continue;
                     }
@@ -174,7 +196,14 @@ pub async fn spawn_proxy_session(
                 let t = target.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
-                    while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                    loop {
+                        let n = tokio::select! {
+                            r = recv_udp.recv_from(&mut buf) => match r {
+                                Ok((n, _)) => n,
+                                Err(_) => break,
+                            },
+                            _ = stop.changed() => break,
+                        };
                         match recv_session.decode(&buf[..n]) {
                             Ok((_src, payload)) => sink(wrap_response(&payload, &t)),
                             Err(e) => tracing::debug!("ss2022 udp decode failed: {e:#}"),
@@ -206,7 +235,14 @@ pub async fn spawn_proxy_session(
                 let recv_key = master_key.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
-                    while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                    loop {
+                        let n = tokio::select! {
+                            r = recv_udp.recv_from(&mut buf) => match r {
+                                Ok((n, _)) => n,
+                                Err(_) => break,
+                            },
+                            _ = stop.changed() => break,
+                        };
                         if n <= kind.key_len() + kind.tag_len() + 7 {
                             continue;
                         }
@@ -248,30 +284,37 @@ pub async fn spawn_proxy_session(
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
             tokio::spawn(async move {
+                let mut stop = stop;
                 // 响应头 [Version][AddonsLen][Addons] 惰性剥离：服务端可能
                 // 等首个 UDP 包才下发，spawn 期阻塞读会死锁。
                 let mut resp = [0u8; 2];
-                if reader.read_exact(&mut resp).await.is_err() {
-                    return;
+                tokio::select! {
+                    _ = stopped!(stop) => return,
+                    r = reader.read_exact(&mut resp) => { if r.is_err() { return; } }
                 }
                 if resp[1] > 0 {
                     let mut addons = vec![0u8; resp[1] as usize];
-                    if reader.read_exact(&mut addons).await.is_err() {
-                        return;
+                    tokio::select! {
+                        _ = stopped!(stop) => return,
+                        r = reader.read_exact(&mut addons) => { if r.is_err() { return; } }
                     }
                 }
                 let mut len_buf = [0u8; 2];
                 loop {
-                    if reader.read_exact(&mut len_buf).await.is_err() {
-                        break;
-                    }
-                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let len = tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read_exact(&mut len_buf) => match r {
+                            Ok(_) => u16::from_be_bytes(len_buf) as usize,
+                            Err(_) => break,
+                        },
+                    };
                     if len == 0 {
                         continue;
                     }
                     let mut payload = vec![0u8; len];
-                    if reader.read_exact(&mut payload).await.is_err() {
-                        break;
+                    tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read_exact(&mut payload) => { if r.is_err() { break; } }
                     }
                     sink(wrap_response(&payload, &t));
                 }
@@ -310,7 +353,11 @@ pub async fn spawn_proxy_session(
             let t = target.clone();
             tokio::spawn(async move {
                 loop {
-                    match reader.read_packet().await {
+                    let packet = tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read_packet() => r,
+                    };
+                    match packet {
                         Ok(payload) => sink(wrap_response(&payload, &t)),
                         Err(e) => {
                             tracing::debug!("vmess udp read ended: {e:#}");
@@ -357,10 +404,17 @@ pub async fn spawn_proxy_session(
                         tracing::debug!("trojan udp bad packet head");
                         break;
                     }
-                    match reader.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    let n = tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read(&mut chunk) => match r {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        },
+                    };
+                    if n == 0 {
+                        break;
                     }
+                    buf.extend_from_slice(&chunk[..n]);
                 }
             });
             tokio::spawn(async move {
@@ -413,18 +467,23 @@ pub async fn spawn_proxy_session(
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
             tokio::spawn(async move {
+                let mut stop = stop;
                 let mut len_buf = [0u8; 2];
                 loop {
-                    if reader.read_exact(&mut len_buf).await.is_err() {
-                        break;
-                    }
-                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let len = tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read_exact(&mut len_buf) => match r {
+                            Ok(_) => u16::from_be_bytes(len_buf) as usize,
+                            Err(_) => break,
+                        },
+                    };
                     if len == 0 {
                         continue;
                     }
                     let mut payload = vec![0u8; len];
-                    if reader.read_exact(&mut payload).await.is_err() {
-                        break;
+                    tokio::select! {
+                        _ = stopped!(stop) => break,
+                        r = reader.read_exact(&mut payload) => { if r.is_err() { break; } }
                     }
                     sink(wrap_response(&payload, &t));
                 }
@@ -453,7 +512,7 @@ pub async fn spawn_proxy_session(
         Proxy::Cns { .. } => {
             let node = crate::outbound::cns::node_from_proxy(&proxy)
                 .ok_or_else(|| anyhow::anyhow!("cns node invalid"))?;
-            return crate::outbound::cns::spawn_udp_session(node, target, sink, wrap_response)
+            return crate::outbound::cns::spawn_udp_session(node, target, sink, wrap_response, stop)
                 .await;
         }
         Proxy::Mieru { .. } => {
@@ -750,7 +809,8 @@ mod tests {
             let _ = tx_done.send(data);
         });
         let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
-        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tx = spawn_proxy_session(proxy, target, sink, wrap, stop_rx).await.unwrap();
         tx.send(b"ping".to_vec()).unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx_done.recv())
             .await
@@ -778,7 +838,8 @@ mod tests {
             let _ = sink_tx.send(data);
         });
         let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
-        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tx = spawn_proxy_session(proxy, target, sink, wrap, stop_rx).await.unwrap();
         tx.send(b"ping-udp".to_vec()).unwrap();
         let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
             .await
@@ -800,7 +861,8 @@ mod tests {
             let _ = sink_tx.send(data);
         });
         let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
-        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tx = spawn_proxy_session(proxy, target, sink, wrap, stop_rx).await.unwrap();
         tx.send(b"hello-udp".to_vec()).unwrap();
         let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
             .await

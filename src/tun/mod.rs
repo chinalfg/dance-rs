@@ -176,15 +176,26 @@ pub fn build_ipv6_udp(
     pkt
 }
 
-/// 往 TUN 写入单个包（忽略 EAGAIN，UDP 场景下由上层重试/重发）。
-async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: Vec<u8>) {
-    if let Ok(mut guard) = writer.writable().await {
-        let _ = guard.try_io(|inner| {
+/// 往 TUN 写入单个包。TUN 暂时不可写（EAGAIN）时等待可写后重试，而不是直接丢弃。
+async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: &[u8]) {
+    let mut rest = pkt;
+    while !rest.is_empty() {
+        let Ok(mut guard) = writer.writable().await else { return };
+        let res = guard.try_io(|inner| {
             use std::io::Write;
-            inner.get_ref().write_all(&pkt)
+            inner.get_ref().write(rest)
         });
+        match res {
+            Ok(Ok(n)) => rest = &rest[n..],
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Ok(Err(_)) | Err(_) => return,
+        }
     }
 }
+
+/// 一次可读事件内最多读取的包数：批量读取降低系统调用次数，同时留出机会处理定时轮询与退出信号。
+const RX_BATCH: usize = 256;
 
 /// 接管 Android VpnService 传入的 fd，启动 TUN 读写循环。
 pub fn attach(
@@ -217,10 +228,25 @@ pub fn attach(
         // UDP/QUIC 与 DNS 处理放到独立 worker，避免慢查询/建连阻塞 TUN 主循环。
         let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(256);
         let udp_rx = Arc::new(tokio::sync::Mutex::new(udp_rx));
+        // 所有 UDP 回包经一个无界通道交给单个写任务，替代原先「每个回包 spawn 一个任务」。
+        let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let w_out = writer.clone();
+        let mut udp_writer_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = udp_writer_shutdown.changed() => break,
+                    pkt = udp_out_rx.recv() => {
+                        let Some(pkt) = pkt else { break };
+                        write_tun_packet(&w_out, &pkt).await;
+                    }
+                }
+            }
+        });
         for _ in 0..2 {
             let rx = udp_rx.clone();
-            let w = writer.clone();
             let c = core.clone();
+            let out = udp_out_tx.clone();
             tokio::spawn(async move {
                 loop {
                     let pkt = {
@@ -228,7 +254,7 @@ pub fn attach(
                         guard.recv().await
                     };
                     let Some(raw) = pkt else { break };
-                    handle_packet(&raw, &w, &c).await;
+                    handle_packet(&raw, &c, &out).await;
                 }
             });
         }
@@ -252,27 +278,35 @@ pub fn attach(
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    let n = match guard.try_io(|inner| {
-                        use std::io::Read;
-                        inner.get_ref().read(&mut buf)
-                    }) {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(_)) | Err(_) => continue,
-                    };
-                    if n == 0 {
-                        break;
+                    // 一次可读事件内批量读到 EAGAIN 为止，再统一 poll 一次。
+                    // 原先每收到一个 TCP 包就完整 poll 一遍协议栈，开销随包数线性增长。
+                    let mut need_poll = false;
+                    for _ in 0..RX_BATCH {
+                        let n = match guard.try_io(|inner| {
+                            use std::io::Read;
+                            inner.get_ref().read(&mut buf)
+                        }) {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(_)) | Err(_) => break,
+                        };
+                        if n == 0 {
+                            // TUN 已关闭。
+                            return;
+                        }
+                        let raw = &buf[..n];
+                        if stack.feed_packet(raw) {
+                            need_poll = true;
+                        } else if let Some(ip) = parse_ip_packet(raw) {
+                            if ip.proto == 17 {
+                                // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
+                                let _ = udp_tx.try_send(raw.to_vec());
+                            }
+                        }
                     }
-                    let raw = &buf[..n];
-                    if stack.feed_packet(raw) {
-                        // TCP 包：立即 poll 一次，尽快发出 SYN-ACK / ACK。
+                    if need_poll {
                         let packets = stack.poll(&core);
                         let left = flush_packets(&writer, packets);
                         stack.requeue_tx(left);
-                    } else if let Some(ip) = parse_ip_packet(raw) {
-                        if ip.proto == 17 {
-                            // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
-                            let _ = udp_tx.try_send(raw.to_vec());
-                        }
                     }
                 }
             }
@@ -314,8 +348,8 @@ fn flush_packets(writer: &Arc<AsyncFd<File>>, packets: Vec<Vec<u8>>) -> Vec<Vec<
 
 async fn handle_packet(
     raw: &[u8],
-    writer: &Arc<AsyncFd<File>>,
     core: &Arc<Core>,
+    udp_out: &mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let Some(pkt) = parse_ip_packet(raw) else {
         return;
@@ -342,7 +376,7 @@ async fn handle_packet(
                     }
                     _ => return,
                 };
-                write_tun_packet(writer, out).await;
+                let _ = udp_out.send(out);
                 return;
             }
         }
@@ -364,12 +398,11 @@ async fn handle_packet(
     ) {
         return;
     }
-    let w = writer.clone();
+    // 回包经单个写任务写回 TUN。通道无界：UDP 回包速率受上游 socket 读取速度约束，
+    // 写任务不可写时积压在此处。
+    let out = udp_out.clone();
     let sink: crate::udp::UdpSink = Arc::new(move |raw| {
-        let w = w.clone();
-        tokio::spawn(async move {
-            write_tun_packet(&w, raw).await;
-        });
+        let _ = out.send(raw);
     });
     let wrap = move |resp: &[u8], _t: &Target| match (src_ip, dest_ip) {
         (IpAddr::V4(client), IpAddr::V4(dest)) => {
