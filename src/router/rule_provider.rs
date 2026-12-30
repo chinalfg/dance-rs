@@ -754,10 +754,13 @@ fn download_direct(url: &str) -> Option<Vec<u8>> {
             return None;
         }
     };
-    match resp.bytes() {
-        Ok(b) => Some(b.to_vec()),
+    match crate::provider::read_body_limited(
+        resp,
+        crate::provider::MAX_DOWNLOAD_BYTES,
+    ) {
+        Ok(b) => Some(b),
         Err(e) => {
-            tracing::warn!("rule-provider read failed: {e:#}");
+            tracing::warn!("rule-provider read failed: {e}");
             None
         }
     }

@@ -1365,6 +1365,10 @@ fn parse_qname(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
 
 /// 从 DNS 响应中提取 A / AAAA 记录（跳过 CNAME 链）。
 fn extract_answer_ip(resp: &[u8], qtype: u16) -> Option<IpAddr> {
+    // DNS 头固定 12 字节。各查询路径已过滤短报文，这里兜底，避免直接索引 resp[6..8]。
+    if resp.len() < 12 {
+        return None;
+    }
     let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
     if ancount == 0 {
         return None;

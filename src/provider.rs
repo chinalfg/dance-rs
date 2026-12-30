@@ -21,6 +21,27 @@ use crate::proxy::Resolved;
 /// 单次 http 拉取超时。
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 订阅 / 规则集单次下载的大小上限。订阅通常只有几百 KB，规则集（含 mrs）几十 MB 以内；
+/// 没有上限时，地址填错或服务端异常返回大文件会把内存直接吃满。
+pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// 流式读取响应体，超过 `limit` 立即中止并报错，而不是读完再判断。
+pub(crate) fn read_body_limited<R: std::io::Read>(
+    r: R,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let n = r
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read body failed: {e}"))?;
+    if n > limit {
+        return Err(format!("download exceeds limit of {limit} bytes"));
+    }
+    Ok(buf)
+}
+
 /// 一个 provider 的运行状态（Core 持有，刷新时整体替换节点列表）。
 #[derive(Debug, Clone)]
 pub struct ProviderState {
@@ -785,8 +806,7 @@ pub fn fetch_http_direct_bytes(cfg: &ProxyProviderConfig) -> Result<Vec<u8>, Str
         if !resp.status().is_success() {
             return Err(format!("provider fetch http {}", resp.status()));
         }
-        resp.bytes()
-            .map(|b| b.to_vec())
+        read_body_limited(resp, MAX_DOWNLOAD_BYTES)
             .map_err(|e| format!("provider read failed: {e}"))
     })
 }
@@ -949,8 +969,11 @@ where
         .and_then(|v| v.parse().ok());
     let mut body: Vec<u8> = buf.split_off(header_end);
     loop {
+        // 完整性判断不能每读一块就从头解码整个 body：chunked 响应体越大，
+        // 重复解码的开销越高（几十 MB 的规则集会把 CPU 耗在空转上）。
+        // 结束块 `0\r\n\r\n` 只会在所有数据块之后出现，看结尾即可。
         let complete = if chunked {
-            decode_chunked(&body).is_some()
+            body.ends_with(b"\r\n0\r\n\r\n") || body.ends_with(b"0\r\n\r\n")
         } else if let Some(len) = content_length {
             body.len() >= len
         } else {
@@ -967,7 +990,7 @@ where
             break;
         }
         body.extend_from_slice(&tmp[..n]);
-        if body.len() > 64 * 1024 * 1024 {
+        if body.len() > MAX_DOWNLOAD_BYTES {
             return Err("provider content too large".into());
         }
     }
@@ -1289,5 +1312,20 @@ proxies:
         assert_eq!(u.path_query, "/sub?token=x");
         let u = parse_url("http://127.0.0.1/sub").unwrap();
         assert_eq!(u.port, 80);
+    }
+
+    #[test]
+    fn read_body_limited_accepts_small_body() {
+        let body = read_body_limited(&b"hello"[..], 16).unwrap();
+        assert_eq!(body, b"hello");
+        // 恰好等于上限也应当接受。
+        let body = read_body_limited(&b"hello"[..], 5).unwrap();
+        assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn read_body_limited_rejects_oversized_body() {
+        let err = read_body_limited(&b"hello world"[..], 5).unwrap_err();
+        assert!(err.contains("exceeds limit"), "unexpected: {err}");
     }
 }
