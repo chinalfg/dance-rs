@@ -291,6 +291,7 @@ pub async fn spawn_udp_session(
     target: Target,
     sink: UdpSink,
     wrap_response: WrapResponse,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<mpsc::UnboundedSender<Vec<u8>>> {
     let target_ip = crate::config::resolve_host(&target.host).await?;
     let tcp = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
@@ -298,18 +299,24 @@ pub async fn spawn_udp_session(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let t = target.clone();
     tokio::spawn(async move {
+        let mut stop = stop;
         loop {
             let mut len_buf = [0u8; 2];
-            if reader.read_exact(&mut len_buf).await.is_err() {
-                break;
-            }
-            let len = u16::from_le_bytes(len_buf) as usize;
+            // 会话退出信号与读取一起 select：UDP 会话表移除本会话后不再永久挂起。
+            let len = tokio::select! {
+                _ = stop.changed() => break,
+                r = reader.read_exact(&mut len_buf) => match r {
+                    Ok(_) => u16::from_le_bytes(len_buf) as usize,
+                    Err(_) => break,
+                },
+            };
             if len == 0 || len > 65535 {
                 break;
             }
             let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).await.is_err() {
-                break;
+            tokio::select! {
+                _ = stop.changed() => break,
+                r = reader.read_exact(&mut body) => { if r.is_err() { break; } }
             }
             if let Some((_ip, _port, payload)) = decode_udp_frame_body(&body) {
                 sink(wrap_response(payload, &t));
@@ -526,7 +533,8 @@ mod tests {
             let _ = tx_done.send(data);
         });
         let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
-        let tx = spawn_udp_session(node, target, sink, wrap).await.unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tx = spawn_udp_session(node, target, sink, wrap, stop_rx).await.unwrap();
         tx.send(b"query".to_vec()).unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx_done.recv())
             .await

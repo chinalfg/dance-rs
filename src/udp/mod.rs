@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::config::{resolve_host, Proxy};
 use crate::core::Core;
@@ -36,12 +36,43 @@ struct Session {
     target: (String, u16),
     upstream: Upstream,
     last_used: Instant,
+    /// 会话退出信号。Session 被 drop（空闲过期 / 被同 key 新目标替换 / clear）时
+    /// Sender 随之 drop，所有接收任务通过 `changed()` 立即返回 Err 而退出，
+    /// 释放上游 socket、缓冲与到代理服务器的连接，不再泄漏。
+    /// 本身不被读取：只靠它的 Drop 生效。
+    #[allow(dead_code)]
+    stop: watch::Sender<bool>,
 }
+
+/// 空闲会话扫描间隔。原先每发一个 UDP 包都全表 `retain`，流量大时是 O(包数 × 会话数)。
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// UDP 会话表：按客户端地址隔离上游 socket，保证回包准确投递。
 #[derive(Default)]
 pub struct UdpSessions {
     map: Mutex<HashMap<SocketAddr, Session>>,
+    /// 上次空闲扫描时刻；None 表示下一次 send 时立即扫描。
+    last_sweep: std::sync::Mutex<Option<Instant>>,
+}
+
+/// 已有会话的发送句柄：锁内取出、锁外发送，避免持锁跨 `.await` 阻塞其他 UDP 包。
+enum SendHandle {
+    Direct(Arc<UdpSocket>, SocketAddr),
+    Proxied(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl SendHandle {
+    async fn send(self, payload: &[u8]) -> anyhow::Result<()> {
+        match self {
+            SendHandle::Direct(upstream, dest) => {
+                upstream.send_to(payload, dest).await?;
+            }
+            SendHandle::Proxied(tx) => {
+                tx.send(payload.to_vec()).ok();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl UdpSessions {
@@ -66,28 +97,28 @@ impl UdpSessions {
         F: Fn(&[u8], &Target) -> Vec<u8> + Send + Sync + 'static,
     {
         let tkey = (target.host.clone(), target.port);
+        // 快路径：命中已有会话则锁内只更新时间并取出句柄，发送在锁外完成。
         {
             let mut map = self.map.lock().await;
-            map.retain(|_, s| s.last_used.elapsed() < SESSION_IDLE);
+            self.sweep_locked(&mut map);
             if let Some(s) = map.get_mut(&key) {
                 if s.target == tkey {
                     s.last_used = Instant::now();
-                    return match &s.upstream {
+                    let handle = match &s.upstream {
                         Upstream::Direct { upstream, dest } => {
-                            upstream.send_to(payload, *dest).await?;
-                            Ok(())
+                            SendHandle::Direct(upstream.clone(), *dest)
                         }
-                        Upstream::Proxied { tx } => {
-                            tx.send(payload.to_vec()).ok();
-                            Ok(())
-                        }
+                        Upstream::Proxied { tx } => SendHandle::Proxied(tx.clone()),
                     };
+                    drop(map);
+                    return handle.send(payload).await;
                 }
             }
         }
 
         let proxy = core.select_proxy_for(target, None).await?;
         let wrap: WrapResponse = Arc::new(wrap_response);
+        let (stop_tx, stop_rx) = watch::channel(false);
         let upstream = match &proxy {
             Proxy::Direct { .. } | Proxy::Dns { .. } => {
                 let ip = resolve_host(&target.host).await?;
@@ -96,13 +127,20 @@ impl UdpSessions {
                 let up = upstream.clone();
                 let t = target.clone();
                 tokio::spawn(async move {
+                    let mut stop_rx = stop_rx;
                     let mut buf = vec![0u8; 65535];
                     loop {
-                        let (n, _) = match up.recv_from(&mut buf).await {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        sink(wrap(&buf[..n], &t));
+                        tokio::select! {
+                            r = up.recv_from(&mut buf) => {
+                                let (n, _) = match r {
+                                    Ok(v) => v,
+                                    Err(_) => break,
+                                };
+                                sink(wrap(&buf[..n], &t));
+                            }
+                            // 会话结束：退出并释放 socket 与 64KB 缓冲。
+                            _ = stop_rx.changed() => break,
+                        }
                     }
                 });
                 Upstream::Direct { upstream, dest }
@@ -112,6 +150,7 @@ impl UdpSessions {
                 target.clone(),
                 sink.clone(),
                 wrap.clone(),
+                stop_rx,
             )
             .await
             {
@@ -125,33 +164,85 @@ impl UdpSessions {
             },
         };
 
-        let (direct, proxied) = {
+        let handle = {
             let mut map = self.map.lock().await;
+            // 同一客户端端口换了目标：旧会话被替换，其任务随 stop 一起退出。
             map.insert(
                 key,
                 Session {
                     target: tkey,
                     upstream,
                     last_used: Instant::now(),
+                    stop: stop_tx,
                 },
             );
             match map.get(&key).map(|s| &s.upstream) {
                 Some(Upstream::Direct { upstream, dest }) => {
-                    (Some((upstream.clone(), *dest)), None)
+                    SendHandle::Direct(upstream.clone(), *dest)
                 }
-                Some(Upstream::Proxied { tx }) => (None, Some(tx.clone())),
-                None => (None, None),
+                Some(Upstream::Proxied { tx }) => SendHandle::Proxied(tx.clone()),
+                None => return Ok(()),
             }
         };
-        if let Some((upstream, dest)) = direct {
-            upstream.send_to(payload, dest).await?;
-        } else if let Some(tx) = proxied {
-            tx.send(payload.to_vec()).ok();
+        handle.send(payload).await
+    }
+
+    /// 清理空闲会话；按 `SWEEP_INTERVAL` 节流。被移除的 Session 在 drop 时通知各任务退出。
+    fn sweep_locked(&self, map: &mut HashMap<SocketAddr, Session>) {
+        let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < SWEEP_INTERVAL) {
+            return;
         }
-        Ok(())
+        *last = Some(Instant::now());
+        map.retain(|_, s| s.last_used.elapsed() < SESSION_IDLE);
     }
 
     pub async fn clear(&self) {
         self.map.lock().await.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::runtime::Handle;
+
+    /// 回归：会话被清理（空闲过期 / clear / 同端口换目标）后，接收任务与 UDP socket
+    /// 必须随之退出。此前接收任务在 socket 上永久挂起，每个会话泄漏 1 个任务 + 64KB + 1 个 fd。
+    #[tokio::test]
+    async fn cleared_session_releases_recv_task() {
+        let cfg = crate::config::Config::from_str("mode: direct\n").unwrap();
+        let core = Arc::new(Core::new(cfg, None));
+        let sessions = UdpSessions::new();
+        let metrics = Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+
+        let sink: UdpSink = Arc::new(|_| {});
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        for port in 20000..21000u16 {
+            sessions
+                .send(
+                    &core,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    sink.clone(),
+                    &target,
+                    b"ping",
+                    |d, _| d.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            metrics.num_alive_tasks() >= before + 1000,
+            "每个会话应启动一个接收任务"
+        );
+
+        sessions.clear().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(metrics.num_alive_tasks(), before, "清理后接收任务应全部退出");
     }
 }

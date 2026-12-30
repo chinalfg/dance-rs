@@ -39,7 +39,14 @@ use crate::outbound::Target;
 const MAX_SOCKETS: usize = 160;
 const SOCKET_BUFFER: usize = 32 * 1024;
 const MTU: usize = 1500;
-const CHANNEL_CAP: usize = 64;
+/// bridge ↔ TUN 循环通道容量（按消息数，每条 ≤ bridge 读缓冲 8KB）。
+/// 上下行共用同一容量；原先 64 条（512KB）在下行拥塞时积压过多。
+const CHANNEL_CAP: usize = 16;
+/// 单条连接下行待写入 smoltcp 的数据上限（字节）。超过后暂停从 bridge 取数据，
+/// 让通道回压，避免弱网下每连接积压近 1MB。
+const PENDING_OUT_CAP: usize = 128 * 1024;
+/// bridge 单次读出站数据的缓冲。
+const BRIDGE_BUF: usize = 8192;
 const TCP_KEEP_IDLE: Duration = Duration::from_secs(120);
 /// 连接进入关闭流程后的宽限期，超过即强制回收槽位（正常 ACK/FIN 远小于 3 秒）。
 const CLOSE_GRACE_MS: i64 = 3_000;
@@ -130,11 +137,15 @@ struct Slot {
     to_bridge: Option<mpsc::Sender<ToBridge>>,
     from_bridge: Option<mpsc::Receiver<FromBridge>>,
     /// 尚未写入 smoltcp TX 缓冲的数据（窗口满时暂存，避免丢包）。
-    pending_out: VecDeque<u8>,
+    /// 按块存放：原先按字节放 `VecDeque<u8>`，写入与弹出都是逐字节操作，
+    /// 高吞吐下行时 CPU 开销是整块复制的数十倍。
+    pending_out: VecDeque<Vec<u8>>,
     /// 已向 bridge 发送过 EOF。
     eof_sent: bool,
     /// 已向 smoltcp 发出 FIN。
     fin_sent: bool,
+    /// `pending_out` 的总字节数（避免每次遍历求和）。
+    pending_bytes: usize,
     /// 分配时间（毫秒），用于清理僵死的 Listen socket。
     created_ms: i64,
     /// 进入关闭流程的时间（毫秒），用于在宽限期后强制回收槽位。
@@ -148,6 +159,7 @@ impl Slot {
             to_bridge: None,
             from_bridge: None,
             pending_out: VecDeque::new(),
+            pending_bytes: 0,
             eof_sent: false,
             fin_sent: false,
             created_ms: 0,
@@ -360,7 +372,15 @@ impl TcpStack {
                 if let Some(rx) = &mut slot.from_bridge {
                     while let Ok(cmd) = rx.try_recv() {
                         match cmd {
-                            FromBridge::Data(d) => slot.pending_out.extend(d),
+                            FromBridge::Data(d) => {
+                                slot.pending_bytes += d.len();
+                                slot.pending_out.push_back(d);
+                                // 积压到上限就停止取数：通道随后填满，bridge 任务
+                                // 在发送上等待（仍继续转发上行），由 TCP 窗口回压。
+                                if slot.pending_bytes >= PENDING_OUT_CAP {
+                                    break;
+                                }
+                            }
                             FromBridge::Close => {
                                 if !slot.fin_sent {
                                     slot.fin_sent = true;
@@ -376,15 +396,23 @@ impl TcpStack {
                 }
                 let slot = &mut self.slots[idx];
                 let sock = self.sockets.get_mut::<TcpSocket>(handle);
-                while sock.may_send() && !slot.pending_out.is_empty() {
-                    let n = slot.pending_out.len().min(4096);
-                    // 临时取出前 n 字节写入 socket，成功后再移除。
-                    let chunk: Vec<u8> = slot.pending_out.iter().take(n).copied().collect();
-                    match sock.send_slice(&chunk) {
+                while sock.may_send() {
+                    let Some(front) = slot.pending_out.front() else { break };
+                    if front.is_empty() {
+                        slot.pending_out.pop_front();
+                        continue;
+                    }
+                    // 直接借用整块写入，不再复制；写完整块才移除。
+                    match sock.send_slice(front) {
+                        Ok(written) if written >= front.len() => {
+                            slot.pending_bytes -= written;
+                            slot.pending_out.pop_front();
+                        }
                         Ok(written) if written > 0 => {
-                            for _ in 0..written {
-                                slot.pending_out.pop_front();
-                            }
+                            // 发送缓冲只容纳了一部分（缓冲已满），保留剩余字节。
+                            slot.pending_bytes -= written;
+                            slot.pending_out[0].drain(..written);
+                            break;
                         }
                         _ => break,
                     }
@@ -545,17 +573,21 @@ async fn bridge(
         relay.abort();
         return;
     }
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; BRIDGE_BUF];
+    // 已从出站读出、尚未写入 to_stack 的下行数据。发送等待期间仍处理上行，
+    // 避免下行拥塞（to_stack 通道满）把上行方向一起卡住。
+    let mut pending: Option<Vec<u8>> = None;
     loop {
         tokio::select! {
-            r = bridge_io.read(&mut buf) => {
+            r = flush_down(&to_stack, &mut pending) => {
+                if r.is_err() {
+                    break;
+                }
+            }
+            r = bridge_io.read(&mut buf), if pending.is_none() => {
                 match r {
                     Ok(0) => break,
-                    Ok(n) => {
-                        if to_stack.send(FromBridge::Data(buf[..n].to_vec())).await.is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => pending = Some(buf[..n].to_vec()),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -576,6 +608,17 @@ async fn bridge(
         }
     }
     relay.abort();
+}
+
+/// 把待发的下行数据写入 TUN 循环；没有待发数据时挂起，等待下一次读取。
+async fn flush_down(
+    to_stack: &mpsc::Sender<FromBridge>,
+    pending: &mut Option<Vec<u8>>,
+) -> Result<(), ()> {
+    match pending.take() {
+        Some(d) => to_stack.send(FromBridge::Data(d)).await.map_err(|_| ()),
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]

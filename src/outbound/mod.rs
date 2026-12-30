@@ -693,7 +693,16 @@ impl OutboundConn {
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // 活跃连接计数用 RAII 守卫：relay 任务被 abort（TUN 槽位回收等）时 future 直接 drop，
+        // 原先末尾的 conn_close() 不会执行，活跃数会只增不减。
+        struct ConnGuard;
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                crate::core::TRAFFIC.conn_close();
+            }
+        }
         crate::core::TRAFFIC.conn_open();
+        let _conn_guard = ConnGuard;
         let result = match self {
             OutboundConn::Plain(mut stream) => {
                 // 实时计数：/traffic 速率不依赖连接关闭。
@@ -712,7 +721,6 @@ impl OutboundConn {
                 Ok(())
             }
         };
-        crate::core::TRAFFIC.conn_close();
         result
     }
 }
