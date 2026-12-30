@@ -222,6 +222,10 @@ const RX_BATCH: usize = 64;
 /// 等待超过这个时长仍写不出去才放弃这个包。
 const TUN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// UDP 回包通道容量。写任务阻塞时最多缓存这么多包（每包上限约 64KB），
+/// 超出即丢弃，避免 TUN 长时间不可写时回包无界堆积。
+const UDP_OUT_CAP: usize = 1024;
+
 async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: &[u8]) {
     let mut rest = pkt;
     while !rest.is_empty() {
@@ -275,8 +279,9 @@ pub fn attach(
         };
         let writer = Arc::new(async_fd);
         // 所有 UDP 回包经一个通道交给单个写任务，替代原先「每个回包 spawn 一个任务」。
-        // 通道无界：回包速率受上游 socket 读取速度限制，只在 TUN 长时间不可写时才会积压。
-        let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        // 通道有界：TUN 长时间不可写时写任务会卡在等待可写上（单包最多 2s），
+        // 此时回包若用无界通道会持续堆积；超过容量直接丢弃，UDP 本身允许丢包。
+        let (udp_out_tx, mut udp_out_rx) = mpsc::channel::<Vec<u8>>(UDP_OUT_CAP);
         let udp_out_writer = writer.clone();
         let mut udp_out_shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -479,7 +484,7 @@ fn dispatch_mixed_udp(
 async fn handle_packet(
     raw: &[u8],
     core: &Arc<Core>,
-    udp_out: &mpsc::UnboundedSender<Vec<u8>>,
+    udp_out: &mpsc::Sender<Vec<u8>>,
 ) {
     let Some(pkt) = parse_ip_packet(raw) else {
         return;
@@ -505,7 +510,11 @@ async fn handle_packet(
             }
             _ => return,
         };
-        let _ = tx.send(out);
+        // 容量满说明 TUN 暂时不可写，直接丢弃：闭包是同步的不能阻塞等待，
+        // 且 UDP 允许丢包，堆积会重新引入内存问题。
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(out) {
+            tracing::debug!("TUN udp_out queue full, dropping response packet");
+        }
     });
     handle_udp_datagram(pkt.src, sport, pkt.dst, dport, &data, respond, core).await;
 }
