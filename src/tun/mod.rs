@@ -214,13 +214,33 @@ pub fn build_ipv6_udp(
     pkt
 }
 
-/// 往 TUN 写入单个包（忽略 EAGAIN，UDP 场景下由上层重试/重发）。
-async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: Vec<u8>) {
-    if let Ok(mut guard) = writer.writable().await {
-        let _ = guard.try_io(|inner| {
+/// 单次可读事件内最多读取的包数：批量读取减少协议栈轮询次数，
+/// 同时留出机会处理定时轮询与退出信号。
+const RX_BATCH: usize = 64;
+
+/// 往 TUN 写入单个包。写缓冲暂时满（EAGAIN）时等待可写后重试，而不是直接丢弃；
+/// 等待超过这个时长仍写不出去才放弃这个包。
+const TUN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: &[u8]) {
+    let mut rest = pkt;
+    while !rest.is_empty() {
+        let guard = match tokio::time::timeout(TUN_WRITE_TIMEOUT, writer.writable()).await {
+            Ok(Ok(g)) => g,
+            _ => return,
+        };
+        let mut guard = guard;
+        let res = guard.try_io(|inner| {
             use std::io::Write;
-            inner.get_ref().write_all(&pkt)
+            inner.get_ref().write(rest)
         });
+        match res {
+            // try_io 的 Err 表示本次未写出（EAGAIN），等待下一次可写再重试。
+            Err(_) => continue,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(n)) => rest = &rest[n..],
+        }
     }
 }
 
@@ -254,6 +274,22 @@ pub fn attach(
             }
         };
         let writer = Arc::new(async_fd);
+        // 所有 UDP 回包经一个通道交给单个写任务，替代原先「每个回包 spawn 一个任务」。
+        // 通道无界：回包速率受上游 socket 读取速度限制，只在 TUN 长时间不可写时才会积压。
+        let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let udp_out_writer = writer.clone();
+        let mut udp_out_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = udp_out_shutdown.changed() => break,
+                    pkt = udp_out_rx.recv() => {
+                        let Some(pkt) = pkt else { break };
+                        write_tun_packet(&udp_out_writer, &pkt).await;
+                    }
+                }
+            }
+        });
         // mixed 栈 UDP 回包通道：worker 把回包 payload 送回 TUN 循环，
         // 由 smoltcp UDP socket 发出（源地址 = 原目标）。
         let (mixed_resp_tx, mut mixed_resp_rx) =
@@ -263,8 +299,8 @@ pub fn attach(
         let udp_rx = Arc::new(tokio::sync::Mutex::new(udp_rx));
         for _ in 0..2 {
             let rx = udp_rx.clone();
-            let w = writer.clone();
             let c = core.clone();
+            let out = udp_out_tx.clone();
             tokio::spawn(async move {
                 loop {
                     let pkt = {
@@ -272,7 +308,7 @@ pub fn attach(
                         guard.recv().await
                     };
                     let Some(raw) = pkt else { break };
-                    handle_packet(&raw, &w, &c).await;
+                    handle_packet(&raw, &c, &out).await;
                 }
             });
         }
@@ -325,46 +361,59 @@ pub fn attach(
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    let n = match guard.try_io(|inner| {
-                        use std::io::Read;
-                        inner.get_ref().read(&mut buf)
-                    }) {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(_)) | Err(_) => continue,
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    let raw = &buf[..n];
-                    // system 栈先接管 TCP：改写后写回 TUN 交内核 / 反向还原回包。
-                    let mut consumed = false;
-                    if let Some(sys) = &system_stack {
-                        match sys.process(raw) {
-                            system::SystemAction::Write(pkt) => {
-                                let left = flush_packets(&writer, vec![pkt]);
-                                if !left.is_empty() {
-                                    // EAGAIN 时丢弃，TCP 靠重传恢复。
-                                    tracing::debug!("TUN system stack write EAGAIN, packet dropped");
+                    // 一次可读事件内批量读到 EAGAIN，再统一 poll 一次协议栈。
+                    // 此前每收到一个 TCP 包就完整 poll 一遍，开销随包数线性增长。
+                    let mut fed = false;
+                    let mut closed = false;
+                    for _ in 0..RX_BATCH {
+                        let n = match guard.try_io(|inner| {
+                            use std::io::Read;
+                            inner.get_ref().read(&mut buf)
+                        }) {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(_)) | Err(_) => break,
+                        };
+                        if n == 0 {
+                            closed = true;
+                            break;
+                        }
+                        let raw = &buf[..n];
+                        // system 栈先接管 TCP：改写后写回 TUN 交内核 / 反向还原回包。
+                        let mut consumed = false;
+                        if let Some(sys) = &system_stack {
+                            match sys.process(raw) {
+                                system::SystemAction::Write(pkt) => {
+                                    let left = flush_packets(&writer, vec![pkt]);
+                                    if !left.is_empty() {
+                                        // EAGAIN 时丢弃，TCP 靠重传恢复。
+                                        tracing::debug!("TUN system stack write EAGAIN, packet dropped");
+                                    }
+                                    consumed = true;
                                 }
-                                consumed = true;
+                                system::SystemAction::Drop => consumed = true,
+                                system::SystemAction::Pass => {}
                             }
-                            system::SystemAction::Drop => consumed = true,
-                            system::SystemAction::Pass => {}
+                        }
+                        if consumed {
+                            // 已由 system 栈处理
+                        } else if stack.feed_packet(raw) {
+                            fed = true;
+                        } else if let Some(ip) = parse_ip_packet(raw) {
+                            if ip.proto == 17 {
+                                // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
+                                let _ = udp_tx.try_send(raw.to_vec());
+                            }
                         }
                     }
-                    if consumed {
-                        // 已由 system 栈处理
-                    } else if stack.feed_packet(raw) {
-                        // TCP（或 mixed 栈 UDP）包：立即 poll，尽快发出 SYN-ACK / ACK / 数据报。
+                    if closed {
+                        break;
+                    }
+                    if fed {
+                        // 批内的 TCP（或 mixed 栈 UDP）包统一在这里 poll，发出 SYN-ACK / ACK / 数据报。
                         let packets = stack.poll(&core);
                         let left = flush_packets(&writer, packets);
                         stack.requeue_tx(left);
                         dispatch_mixed_udp(&mut stack, &core, &mixed_resp_tx);
-                    } else if let Some(ip) = parse_ip_packet(raw) {
-                        if ip.proto == 17 {
-                            // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
-                            let _ = udp_tx.try_send(raw.to_vec());
-                        }
                     }
                 }
             }
@@ -427,7 +476,11 @@ fn dispatch_mixed_udp(
     }
 }
 
-async fn handle_packet(raw: &[u8], writer: &Arc<AsyncFd<File>>, core: &Arc<Core>) {
+async fn handle_packet(
+    raw: &[u8],
+    core: &Arc<Core>,
+    udp_out: &mpsc::UnboundedSender<Vec<u8>>,
+) {
     let Some(pkt) = parse_ip_packet(raw) else {
         return;
     };
@@ -441,7 +494,7 @@ async fn handle_packet(raw: &[u8], writer: &Arc<AsyncFd<File>>, core: &Arc<Core>
     let data = data.to_vec();
     // 直通栈回包：手工拼 IP+UDP 包写回 TUN，五元组与请求对称。
     let (src_ip, dest_ip) = (pkt.src, pkt.dst);
-    let writer = writer.clone();
+    let tx = udp_out.clone();
     let respond: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |payload| {
         let out = match (src_ip, dest_ip) {
             (IpAddr::V4(client), IpAddr::V4(dest)) => {
@@ -452,10 +505,7 @@ async fn handle_packet(raw: &[u8], writer: &Arc<AsyncFd<File>>, core: &Arc<Core>
             }
             _ => return,
         };
-        let writer = writer.clone();
-        tokio::spawn(async move {
-            write_tun_packet(&writer, out).await;
-        });
+        let _ = tx.send(out);
     });
     handle_udp_datagram(pkt.src, sport, pkt.dst, dport, &data, respond, core).await;
 }

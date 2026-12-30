@@ -31,6 +31,33 @@ enum Upstream {
 /// 空闲 UDP 会话超时；超时后释放上游 socket / 中继任务。
 const SESSION_IDLE: Duration = Duration::from_secs(60);
 
+/// 过期扫描的节流间隔。
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 已有会话的发送句柄：从会话表取出后在锁外发送。
+enum SendTo {
+    Direct(Arc<UdpSocket>, SocketAddr),
+    Proxied(mpsc::Sender<Vec<u8>>),
+}
+
+impl SendTo {
+    async fn send(self, payload: &[u8]) -> anyhow::Result<()> {
+        match self {
+            Self::Direct(upstream, dest) => {
+                upstream
+                    .send_to(payload, dest)
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from)
+            }
+            Self::Proxied(tx) => {
+                let _ = tx.try_send(payload.to_vec());
+                Ok(())
+            }
+        }
+    }
+}
+
 /// 每个客户端五元组对应的上游 UDP 会话。
 struct Session {
     target: (String, u16),
@@ -53,6 +80,8 @@ impl Session {
 #[derive(Default)]
 pub struct UdpSessions {
     map: Mutex<HashMap<SocketAddr, Session>>,
+    /// 上次过期扫描的时间。
+    last_sweep: std::sync::Mutex<Option<Instant>>,
 }
 
 impl UdpSessions {
@@ -79,26 +108,19 @@ impl UdpSessions {
         let tkey = (target.host.clone(), target.port);
         {
             let mut map = self.map.lock().await;
-            map.retain(|_, s| {
-                let keep = s.last_used.elapsed() < SESSION_IDLE;
-                if !keep {
-                    s.abort_recv();
-                }
-                keep
-            });
+            self.sweep_expired(&mut map);
             if let Some(s) = map.get_mut(&key) {
                 if s.target == tkey {
                     s.last_used = Instant::now();
-                    return match &s.upstream {
+                    let out = match &s.upstream {
                         Upstream::Direct { upstream, dest } => {
-                            upstream.send_to(payload, *dest).await?;
-                            Ok(())
+                            SendTo::Direct(upstream.clone(), *dest)
                         }
-                        Upstream::Proxied { tx } => {
-                            let _ = tx.try_send(payload.to_vec());
-                            Ok(())
-                        }
+                        Upstream::Proxied { tx } => SendTo::Proxied(tx.clone()),
                     };
+                    // 在锁外发送：此前持锁等待 send_to，一个会话发送变慢时
+                    // 会卡住所有 UDP 会话的收发。
+                    return out.send(payload).await;
                 }
             }
         }
@@ -151,7 +173,7 @@ impl UdpSessions {
             },
         };
 
-        let (direct, proxied) = {
+        let out = {
             let mut map = self.map.lock().await;
             if let Some(old) = map.insert(
                 key,
@@ -166,18 +188,30 @@ impl UdpSessions {
             }
             match map.get(&key).map(|s| &s.upstream) {
                 Some(Upstream::Direct { upstream, dest }) => {
-                    (Some((upstream.clone(), *dest)), None)
+                    SendTo::Direct(upstream.clone(), *dest)
                 }
-                Some(Upstream::Proxied { tx }) => (None, Some(tx.clone())),
-                None => (None, None),
+                Some(Upstream::Proxied { tx }) => SendTo::Proxied(tx.clone()),
+                None => return Ok(()),
             }
         };
-        if let Some((upstream, dest)) = direct {
-            upstream.send_to(payload, dest).await?;
-        } else if let Some(tx) = proxied {
-            let _ = tx.try_send(payload.to_vec());
+        out.send(payload).await
+    }
+
+    /// 清理空闲会话并中止其回包任务。按 `SWEEP_INTERVAL` 节流：
+    /// 此前每个 UDP 包都把整张表扫描一遍，会话多时开销随包数增长。
+    fn sweep_expired(&self, map: &mut HashMap<SocketAddr, Session>) {
+        let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < SWEEP_INTERVAL) {
+            return;
         }
-        Ok(())
+        *last = Some(Instant::now());
+        map.retain(|_, s| {
+            let keep = s.last_used.elapsed() < SESSION_IDLE;
+            if !keep {
+                s.abort_recv();
+            }
+            keep
+        });
     }
 
     pub async fn clear(&self) {
@@ -186,5 +220,53 @@ impl UdpSessions {
             s.abort_recv();
         }
         map.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::runtime::Handle;
+
+    /// 回归：会话被清理（空闲过期 / clear / 同端口换目标）后，接收任务与 UDP socket
+    /// 必须随之退出，否则每个会话留下 1 个任务 + 64KB 缓冲 + 1 个 socket。
+    #[tokio::test]
+    async fn cleared_session_releases_recv_task() {
+        let cfg = crate::config::Config::from_str("mode: direct\n").unwrap();
+        let core = Arc::new(Core::new(cfg, None));
+        let sessions = UdpSessions::new();
+        let before = Handle::current().metrics().num_alive_tasks();
+
+        let sink: UdpSink = Arc::new(|_| {});
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        for port in 20000..21000u16 {
+            sessions
+                .send(
+                    &core,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    sink.clone(),
+                    &target,
+                    b"ping",
+                    |d, _| d.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            Handle::current().metrics().num_alive_tasks() >= before + 1000,
+            "每个会话应启动一个接收任务"
+        );
+
+        sessions.clear().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            Handle::current().metrics().num_alive_tasks(),
+            before,
+            "清理后接收任务应全部退出"
+        );
     }
 }

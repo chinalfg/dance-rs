@@ -297,7 +297,7 @@ pub async fn spawn_udp_session(
     let stream = handshake(tcp, &node, &target, true).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let t = target.clone();
-    tokio::spawn(async move {
+    let recv = tokio::spawn(async move {
         loop {
             let mut len_buf = [0u8; 2];
             if reader.read_exact(&mut len_buf).await.is_err() {
@@ -315,9 +315,9 @@ pub async fn spawn_udp_session(
                 sink(wrap_response(payload, &t));
             }
         }
-    });
+    }).abort_handle();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
+    crate::udp::proxy::abort_when_done(recv, async move {
         while let Some(payload) = rx.recv().await {
             let frame = encode_udp_frame(target_ip, target.port, &payload);
             if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {

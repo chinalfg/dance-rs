@@ -168,7 +168,7 @@ pub struct DnsState {
     cfg: DnsConfig,
     next_ip: AtomicU32,
     ip_to_domain: Mutex<HashMap<Ipv4Addr, String>>,
-    domain_to_ip: Mutex<HashMap<String, Ipv4Addr>>,
+    domain_to_ip: Arc<Mutex<HashMap<String, Ipv4Addr>>>,
     /// v4 分配顺序（FIFO 淘汰用，只记域名）。
     v4_order: Mutex<VecDeque<String>>,
     base: u32,
@@ -176,7 +176,7 @@ pub struct DnsState {
     /// IPv6 fake-ip 分配游标与映射（AAAA 查询）。
     v6_next: Mutex<u128>,
     v6_ip_to_domain: Mutex<HashMap<Ipv6Addr, String>>,
-    v6_domain_to_ip: Mutex<HashMap<String, Ipv6Addr>>,
+    v6_domain_to_ip: Arc<Mutex<HashMap<String, Ipv6Addr>>>,
     /// v6 分配顺序（FIFO 淘汰用，只记域名）。
     v6_order: Mutex<VecDeque<String>>,
     /// respect-rules 时回查路由的 Core 弱引用（避免循环引用）。
@@ -200,13 +200,13 @@ impl DnsState {
             cfg: cfg.clone(),
             next_ip: AtomicU32::new(base),
             ip_to_domain: Mutex::new(HashMap::new()),
-            domain_to_ip: Mutex::new(HashMap::new()),
+            domain_to_ip: Arc::new(Mutex::new(HashMap::new())),
             v4_order: Mutex::new(VecDeque::new()),
             base,
             mask,
             v6_next: Mutex::new(v6_base),
             v6_ip_to_domain: Mutex::new(HashMap::new()),
-            v6_domain_to_ip: Mutex::new(HashMap::new()),
+            v6_domain_to_ip: Arc::new(Mutex::new(HashMap::new())),
             v6_order: Mutex::new(VecDeque::new()),
             core: Mutex::new(None),
             hosts: Mutex::new(HashMap::new()),
@@ -344,19 +344,15 @@ impl DnsState {
                 _ => return,
             }
         };
-        let doc = serde_json::json!({
-            "v4": lock(&self.domain_to_ip)
-                .iter()
-                .map(|(d, ip)| (d.clone(), ip.to_string()))
-                .collect::<HashMap<_, _>>(),
-            "v6": lock(&self.v6_domain_to_ip)
-                .iter()
-                .map(|(d, ip)| (d.clone(), ip.to_string()))
-                .collect::<HashMap<_, _>>(),
-        });
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let v4 = Arc::clone(&self.domain_to_ip);
+        let v6 = Arc::clone(&self.v6_domain_to_ip);
+        // 序列化与写文件放到阻塞线程池：此前在 tokio 线程上同步完成，并先把全部域名
+        // 克隆进新表、再拼成完整字符串，峰值同时存在多份映射。现在直接借用原表流式写出。
+        // 不在异步运行环境里（同步调用/测试）时直接写出，保证调用返回时文件已更新。
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || persist_mappings(&path, &v4, &v6));
+        } else {
+            persist_mappings(&path, &v4, &v6);
         }
     }
 
@@ -501,6 +497,54 @@ impl DnsState {
 }
 
 /// 锁中毒时恢复内部数据继续用，避免 DNS 线程连环 panic。
+fn persist_mappings(
+    path: &std::path::Path,
+    v4: &Arc<Mutex<HashMap<String, Ipv4Addr>>>,
+    v6: &Arc<Mutex<HashMap<String, Ipv6Addr>>>,
+) {
+    let doc = PersistDoc {
+        v4: Arc::clone(v4),
+        v6: Arc::clone(v6),
+    };
+    let tmp = path.with_extension("json.tmp");
+    let write = std::fs::File::create(&tmp).and_then(|f| {
+        serde_json::to_writer(std::io::BufWriter::new(f), &doc).map_err(std::io::Error::other)
+    });
+    if write.is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// fake-ip 映射的落盘格式：`{"v4":{域名:IP},"v6":{域名:IP}}`。
+struct PersistDoc {
+    v4: Arc<Mutex<HashMap<String, Ipv4Addr>>>,
+    v6: Arc<Mutex<HashMap<String, Ipv6Addr>>>,
+}
+
+impl serde::Serialize for PersistDoc {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(2))?;
+        map.serialize_entry("v4", &IpMap(&*lock(&self.v4)))?;
+        map.serialize_entry("v6", &IpMap(&*lock(&self.v6)))?;
+        map.end()
+    }
+}
+
+/// 把 `(域名, IP)` 表序列化成 JSON 对象，IP 以文本形式输出，不产生临时表。
+struct IpMap<'a, V>(&'a HashMap<String, V>);
+
+impl<V: std::fmt::Display> serde::Serialize for IpMap<'_, V> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (domain, ip) in self.0 {
+            map.serialize_entry(domain, &ip.to_string())?;
+        }
+        map.end()
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

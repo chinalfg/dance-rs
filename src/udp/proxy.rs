@@ -92,6 +92,21 @@ pub fn encode_vless_udp_header(uuid: &[u8; 16], target: &Target) -> Vec<u8> {
     out
 }
 
+/// 运行 UDP 会话的出站（发送）任务，并在它结束时中止对应的接收任务。
+///
+/// 接收任务阻塞在读上游（TCP 流或 UDP socket）上。会话过期或被替换后，出站通道关闭、
+/// 发送任务退出，但接收任务不会自己结束：它还持有流的一半，连接不会关闭，
+/// 任务、到代理服务器的连接和缓冲会一直留着。发送结束时显式中止它。
+pub(crate) fn abort_when_done<F>(recv: tokio::task::AbortHandle, send: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        send.await;
+        recv.abort();
+    });
+}
+
 /// 为选中代理创建 UDP 中继会话，返回投递出站数据报的通道。
 pub async fn spawn_proxy_session(
     proxy: Proxy,
@@ -114,7 +129,7 @@ pub async fn spawn_proxy_session(
             let udp = Arc::new(crate::net::bind_udp_for(assoc_addr).await?);
             let recv_udp = udp.clone();
             let t = target.clone();
-            tokio::spawn(async move {
+            let recv = tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
                 while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                     if n < 10 {
@@ -139,9 +154,9 @@ pub async fn spawn_proxy_session(
                         }
                     }
                 }
-            });
+            }).abort_handle();
             let enc_addr = encode_target_addr(&target);
-            tokio::spawn(async move {
+            abort_when_done(recv, async move {
                 let _ctrl = _ctrl;
                 while let Some(payload) = rx.recv().await {
                     let mut pkt = Vec::with_capacity(3 + enc_addr.len() + payload.len());
@@ -173,7 +188,7 @@ pub async fn spawn_proxy_session(
                 let recv_udp = udp.clone();
                 let recv_session = session.clone();
                 let t = target.clone();
-                tokio::spawn(async move {
+                let recv = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
                     while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                         match recv_session.decode(&buf[..n]) {
@@ -181,8 +196,8 @@ pub async fn spawn_proxy_session(
                             Err(e) => tracing::debug!("ss2022 udp decode failed: {e:#}"),
                         }
                     }
-                });
-                tokio::spawn(async move {
+                }).abort_handle();
+                abort_when_done(recv, async move {
                     while let Some(payload) = rx.recv().await {
                         match session.encode(&target, &payload) {
                             Ok(out) => {
@@ -205,7 +220,7 @@ pub async fn spawn_proxy_session(
                 let t = target.clone();
                 let master_key = evp_bytes_to_key(password.as_bytes(), kind.key_len());
                 let recv_key = master_key.clone();
-                tokio::spawn(async move {
+                let recv = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
                     while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                         if n <= kind.key_len() + kind.tag_len() + 7 {
@@ -219,9 +234,9 @@ pub async fn spawn_proxy_session(
                             }
                         }
                     }
-                });
+                }).abort_handle();
                 let enc_addr = encode_target_addr(&target);
-                tokio::spawn(async move {
+                abort_when_done(recv, async move {
                     while let Some(payload) = rx.recv().await {
                         let mut salt = vec![0u8; kind.key_len()];
                         rand::thread_rng().fill_bytes(&mut salt);
@@ -248,7 +263,7 @@ pub async fn spawn_proxy_session(
             stream.flush().await?;
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
-            tokio::spawn(async move {
+            let recv = tokio::spawn(async move {
                 // 响应头 [Version][AddonsLen][Addons] 惰性剥离：服务端可能
                 // 等首个 UDP 包才下发，spawn 期阻塞读会死锁。
                 let mut resp = [0u8; 2];
@@ -276,8 +291,8 @@ pub async fn spawn_proxy_session(
                     }
                     sink(wrap_response(&payload, &t));
                 }
-            });
-            tokio::spawn(async move {
+            }).abort_handle();
+            abort_when_done(recv, async move {
                 while let Some(payload) = rx.recv().await {
                     if payload.is_empty() || payload.len() > 65535 {
                         continue;
@@ -309,7 +324,7 @@ pub async fn spawn_proxy_session(
             };
             let (mut writer, mut reader) = conn.into_udp();
             let t = target.clone();
-            tokio::spawn(async move {
+            let recv = tokio::spawn(async move {
                 loop {
                     match reader.read_packet().await {
                         Ok(payload) => sink(wrap_response(&payload, &t)),
@@ -319,8 +334,8 @@ pub async fn spawn_proxy_session(
                         }
                     }
                 }
-            });
-            tokio::spawn(async move {
+            }).abort_handle();
+            abort_when_done(recv, async move {
                 while let Some(payload) = rx.recv().await {
                     if payload.is_empty() {
                         continue;
@@ -340,7 +355,7 @@ pub async fn spawn_proxy_session(
                 .await?;
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
-            tokio::spawn(async move {
+            let recv = tokio::spawn(async move {
                 let mut buf: Vec<u8> = Vec::with_capacity(65535);
                 let mut chunk = vec![0u8; 16384];
                 loop {
@@ -363,8 +378,8 @@ pub async fn spawn_proxy_session(
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
-            });
-            tokio::spawn(async move {
+            }).abort_handle();
+            abort_when_done(recv, async move {
                 while let Some(payload) = rx.recv().await {
                     if payload.is_empty() || payload.len() > 65535 {
                         continue;
@@ -413,7 +428,7 @@ pub async fn spawn_proxy_session(
             stream.flush().await?;
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
-            tokio::spawn(async move {
+            let recv = tokio::spawn(async move {
                 let mut len_buf = [0u8; 2];
                 loop {
                     if reader.read_exact(&mut len_buf).await.is_err() {
@@ -429,8 +444,8 @@ pub async fn spawn_proxy_session(
                     }
                     sink(wrap_response(&payload, &t));
                 }
-            });
-            tokio::spawn(async move {
+            }).abort_handle();
+            abort_when_done(recv, async move {
                 while let Some(payload) = rx.recv().await {
                     if payload.is_empty() || payload.len() > 65535 {
                         continue;
@@ -760,6 +775,84 @@ mod tests {
         assert_eq!(got, b"pong");
         server.abort();
     }
+    /// 回归：出站通道关闭（会话过期或被替换）后，基于 TCP 流的接收任务必须退出。
+    /// 此前它一直阻塞在 read 上，并持有流的一半，到代理服务器的连接也不会关闭，
+    /// 每个过期会话留下 2 个任务和 1 条连接。
+    #[tokio::test]
+    async fn stream_session_releases_recv_task_after_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let closed = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 假代理服务器：回 VLESS 响应头后保持连接，直到客户端一侧关闭。
+        let server = {
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else { break };
+                    let closed = closed.clone();
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 26];
+                        if s.read_exact(&mut head).await.is_err()
+                            || s.write_all(&[0x00, 0x00]).await.is_err()
+                        {
+                            return;
+                        }
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            })
+        };
+
+        let proxy: Proxy = serde_yaml::from_str(&format!(
+            "type: vless\nname: v\nserver: {}\nport: {}\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\n",
+            addr.ip(),
+            addr.port()
+        ))
+        .unwrap();
+        let target = Target {
+            host: "1.2.3.4".into(),
+            port: 5353,
+        };
+        let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        let before = tasks();
+
+        let mut senders = Vec::new();
+        let mut _keep = Vec::new();
+        for _ in 0..20 {
+            let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            _keep.push(sink_rx);
+            let sink: UdpSink = Arc::new(move |data| {
+                let _ = sink_tx.send(data);
+            });
+            let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
+            senders.push(spawn_proxy_session(proxy.clone(), target.clone(), sink, wrap).await.unwrap());
+        }
+        assert!(tasks() >= before + 40, "每个会话应有收发两个任务");
+
+        // 会话过期或被替换：出站通道的发送端被丢弃。
+        drop(senders);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while closed.load(Ordering::SeqCst) < 20 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("到代理服务器的连接应随会话结束而关闭");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(tasks() <= before + 1, "会话结束后收发任务应全部退出");
+
+        server.abort();
+    }
+
     /// 本地冒烟：sing-box anytls 服务端（127.0.0.1:18443，密码 atpw）+
     /// UDP echo 127.0.0.1:15353 在跑时手动执行：
     /// cargo test --lib anytls_udp_singbox_smoke -- --ignored
