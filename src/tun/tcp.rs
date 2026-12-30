@@ -16,7 +16,7 @@
 //! 每个 TCP 连接占一个 smoltcp TcpSocket + 一个 tokio bridge 任务；SocketSet 由
 //! 单个 TUN 循环独占，避免跨任务借用与加锁。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
@@ -26,6 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, CongestionControl, Socket as TcpSocket, State};
+use smoltcp::socket::udp::{PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket, UdpMetadata};
+use smoltcp::wire::IpEndpoint;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,12 +41,36 @@ use crate::outbound::Target;
 const MAX_SOCKETS: usize = 160;
 const SOCKET_BUFFER: usize = 32 * 1024;
 const MTU: usize = 1500;
-const CHANNEL_CAP: usize = 64;
+const CHANNEL_CAP: usize = 16;
+/// 下行待发队列上限（2×socket 缓冲）：满了就停从 bridge 取数，
+/// 让 channel→duplex→代理读端逐级背压，队列不再无界堆积涨 RSS。
+const PENDING_OUT_CAP: usize = 64 * 1024;
+/// 待写 TUN 包队列上限：EAGAIN 持续时丢弃多余包，TCP 靠重传恢复。
+const PENDING_TX_CAP: usize = 256;
 const TCP_KEEP_IDLE: Duration = Duration::from_secs(120);
 /// 连接进入关闭流程后的宽限期，超过即强制回收槽位（正常 ACK/FIN 远小于 3 秒）。
 const CLOSE_GRACE_MS: i64 = 3_000;
 /// 只收到 SYN 未完成握手的最长等待时间。
 const HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
+/// mixed 栈 UDP socket 池：按目标端口一个 socket（any_ip + local_address 区分目标 IP）。
+const MAX_UDP_SOCKETS: usize = 64;
+const UDP_BUFFER: usize = 32 * 1024;
+const UDP_IDLE_MS: i64 = 60_000;
+
+/// mixed 栈从 smoltcp UDP socket 收到的一个数据报。
+#[derive(Debug, Clone)]
+pub struct UdpDatagram {
+    pub src: IpAddr,
+    pub sport: u16,
+    pub dst: IpAddr,
+    pub dport: u16,
+    pub data: Vec<u8>,
+}
+
+struct UdpSlot {
+    handle: SocketHandle,
+    last_ms: i64,
+}
 
 /// smoltcp 发出的待写入 TUN 的原始 IP 包。
 struct TunRxToken {
@@ -174,10 +200,18 @@ pub struct TcpStack {
     pending_tx: VecDeque<Vec<u8>>,
     /// 上次因槽位耗尽打印告警的时间，避免刷屏。
     last_exhausted_ms: i64,
+    /// mixed 栈：UDP 也进 smoltcp Interface 终止（mips/system 时 UDP 直通转发，不建 socket）。
+    mixed_udp: bool,
+    udp_sockets: HashMap<u16, UdpSlot>,
+    udp_inbox: VecDeque<UdpDatagram>,
 }
 
 impl TcpStack {
     pub fn new(fd: RawFd) -> Self {
+        Self::with_mixed_udp(fd, false)
+    }
+
+    pub fn with_mixed_udp(fd: RawFd, mixed_udp: bool) -> Self {
         let mut device = TunDevice {
             fd,
             rx: VecDeque::new(),
@@ -220,12 +254,110 @@ impl TcpStack {
             slots,
             pending_tx: VecDeque::new(),
             last_exhausted_ms: 0,
+            mixed_udp,
+            udp_sockets: HashMap::new(),
+            udp_inbox: VecDeque::new(),
         }
     }
 
-    /// 分析一个 IPv4/IPv6 包，若是 TCP 则分配 socket 并入队；返回是否为 TCP 包。
+    pub fn mixed_udp(&self) -> bool {
+        self.mixed_udp
+    }
+
+    /// mixed 栈：确保目标端口有 UDP socket（池满时淘汰最久未用的）。
+    fn ensure_udp_socket(&mut self, dport: u16) {
+        let now = now_ms();
+        if let Some(slot) = self.udp_sockets.get_mut(&dport) {
+            slot.last_ms = now;
+            return;
+        }
+        // 先清过期，再按需淘汰最旧。
+        let expired: Vec<u16> = self
+            .udp_sockets
+            .iter()
+            .filter(|(_, v)| now - v.last_ms > UDP_IDLE_MS)
+            .map(|(k, _)| *k)
+            .collect();
+        for port in expired {
+            if let Some(slot) = self.udp_sockets.remove(&port) {
+                self.sockets.remove(slot.handle);
+            }
+        }
+        if self.udp_sockets.len() >= MAX_UDP_SOCKETS {
+            if let Some(oldest) = self
+                .udp_sockets
+                .iter()
+                .min_by_key(|(_, v)| v.last_ms)
+                .map(|(k, _)| *k)
+            {
+                if let Some(slot) = self.udp_sockets.remove(&oldest) {
+                    self.sockets.remove(slot.handle);
+                }
+            }
+        }
+        let mut sock = UdpSocket::new(
+            UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 32], vec![0u8; UDP_BUFFER]),
+            UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 32], vec![0u8; UDP_BUFFER]),
+        );
+        if sock
+            .bind(IpListenEndpoint {
+                addr: None,
+                port: dport,
+            })
+            .is_err()
+        {
+            tracing::warn!("TUN mixed UDP bind port {dport} failed");
+            return;
+        }
+        let handle = self.sockets.add(sock);
+        self.udp_sockets.insert(
+            dport,
+            UdpSlot {
+                handle,
+                last_ms: now,
+            },
+        );
+    }
+
+    /// 取走 mixed 栈已收到的 UDP 数据报（poll 后调用）。
+    pub fn take_udp_datagrams(&mut self) -> Vec<UdpDatagram> {
+        self.udp_inbox.drain(..).collect()
+    }
+
+    /// mixed 栈：经 UDP socket 回包，源地址固定为原目标 (dst, dport)。
+    /// 返回 false 表示 socket 不存在/缓冲满（UDP 丢弃语义，调用方不重试）。
+    pub fn send_udp(&mut self, dst: IpAddr, dport: u16, client: IpAddr, sport: u16, data: &[u8]) -> bool {
+        self.ensure_udp_socket(dport);
+        let Some(slot) = self.udp_sockets.get(&dport) else {
+            return false;
+        };
+        let handle = slot.handle;
+        let meta = UdpMetadata {
+            endpoint: IpEndpoint::new(to_smol_ip(client), sport),
+            local_address: Some(to_smol_ip(dst)),
+            meta: Default::default(),
+        };
+        let sock = self.sockets.get_mut::<UdpSocket>(handle);
+        sock.send_slice(data, meta).is_ok()
+    }
+
+    /// 分析一个 IPv4/IPv6 包：TCP 分配 socket 并入队；mixed 栈下 UDP 也入队
+    /// 进 smoltcp UDP socket。返回 true 表示已被协议栈消费（调用方应 poll）。
     pub fn feed_packet(&mut self, raw: &[u8]) -> bool {
         let Some((src, sport, dst, dport, syn)) = parse_tcp_packet(raw) else {
+            if self.mixed_udp {
+                if let Some(ip) = super::parse_ip_packet(raw) {
+                    if ip.proto == 17 {
+                        if let Some((_, dport, _)) = super::parse_udp(&ip.payload) {
+                            self.ensure_udp_socket(dport);
+                            if self.device.rx.len() < 512 {
+                                self.device.rx.push_back(raw.to_vec());
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
             return false;
         };
         if syn {
@@ -236,7 +368,9 @@ impl TcpStack {
                 self.allocate(src, sport, dst, dport);
             }
         }
-        self.device.rx.push_back(raw.to_vec());
+        if self.device.rx.len() < 512 {
+            self.device.rx.push_back(raw.to_vec());
+        }
         true
     }
 
@@ -277,6 +411,7 @@ impl TcpStack {
         let now = now_ms();
         self.iface
             .poll(SmolInstant::from_millis(now), &mut self.device, &mut self.sockets);
+        self.drain_udp_sockets(now);
 
         for idx in 0..MAX_SOCKETS {
             let handle = self.handles[idx];
@@ -358,7 +493,8 @@ impl TcpStack {
             if may_send {
                 let slot = &mut self.slots[idx];
                 if let Some(rx) = &mut slot.from_bridge {
-                    while let Ok(cmd) = rx.try_recv() {
+                    while slot.pending_out.len() < PENDING_OUT_CAP {
+                        let Ok(cmd) = rx.try_recv() else { break };
                         match cmd {
                             FromBridge::Data(d) => slot.pending_out.extend(d),
                             FromBridge::Close => {
@@ -377,17 +513,19 @@ impl TcpStack {
                 let slot = &mut self.slots[idx];
                 let sock = self.sockets.get_mut::<TcpSocket>(handle);
                 while sock.may_send() && !slot.pending_out.is_empty() {
-                    let n = slot.pending_out.len().min(4096);
-                    // 临时取出前 n 字节写入 socket，成功后再移除。
-                    let chunk: Vec<u8> = slot.pending_out.iter().take(n).copied().collect();
-                    match sock.send_slice(&chunk) {
-                        Ok(written) if written > 0 => {
-                            for _ in 0..written {
-                                slot.pending_out.pop_front();
-                            }
-                        }
-                        _ => break,
+                    let n = slot.pending_out.len().min(8192);
+                    let written = {
+                        let buf = slot.pending_out.make_contiguous();
+                        sock.send_slice(&buf[..n]).unwrap_or(0)
+                    };
+                    if written == 0 {
+                        break;
                     }
+                    slot.pending_out.drain(..written);
+                }
+                // 队列排空后释放峰值容量，避免 RSS 长期挂在高水位。
+                if slot.pending_out.is_empty() && slot.pending_out.capacity() > PENDING_OUT_CAP {
+                    slot.pending_out.shrink_to_fit();
                 }
             }
 
@@ -430,16 +568,84 @@ impl TcpStack {
         self.iface
             .poll(SmolInstant::from_millis(now_ms()), &mut self.device, &mut self.sockets);
         self.pending_tx.extend(self.device.tx.drain(..));
+        while self.pending_tx.len() > PENDING_TX_CAP {
+            self.pending_tx.pop_front();
+        }
         // 返回当前所有待写包，由调用方异步写入 TUN。
         let result: Vec<Vec<u8>> = self.pending_tx.drain(..).collect();
         result
     }
 
+    /// mixed 栈：把 UDP socket 里的数据报搬进 inbox，等 TUN 循环取走转发。
+    fn drain_udp_sockets(&mut self, now: i64) {
+        if !self.mixed_udp || self.udp_sockets.is_empty() {
+            return;
+        }
+        let ports: Vec<u16> = self.udp_sockets.keys().copied().collect();
+        for port in ports {
+            let Some(slot) = self.udp_sockets.get_mut(&port) else {
+                continue;
+            };
+            let handle = slot.handle;
+            let sock = self.sockets.get_mut::<UdpSocket>(handle);
+            let mut got = false;
+            while sock.can_recv() {
+                let Ok((data, meta)) = sock.recv() else { break };
+                let data = data.to_vec();
+                let Some(dst) = meta.local_address.map(from_smol_ip) else {
+                    continue;
+                };
+                got = true;
+                if self.udp_inbox.len() < 512 {
+                    self.udp_inbox.push_back(UdpDatagram {
+                        src: from_smol_ip(meta.endpoint.addr),
+                        sport: meta.endpoint.port,
+                        dst,
+                        dport: port,
+                        data,
+                    });
+                }
+            }
+            if got {
+                if let Some(slot) = self.udp_sockets.get_mut(&port) {
+                    slot.last_ms = now;
+                }
+            }
+        }
+    }
+
+    /// 测试用：只驱动协议栈收发，不处理 TCP bridge（不需要 Core）。
+    #[cfg(test)]
+    fn poll_for_test(&mut self) -> Vec<Vec<u8>> {
+        let now = now_ms();
+        self.iface
+            .poll(SmolInstant::from_millis(now), &mut self.device, &mut self.sockets);
+        self.drain_udp_sockets(now);
+        self.device.tx.drain(..).collect()
+    }
+
     /// 写入失败（EAGAIN）时把数据包放回队列，下次 poll 重试。
     pub fn requeue_tx(&mut self, packets: Vec<Vec<u8>>) {
-        for p in packets {
+        for p in packets.into_iter().rev() {
+            if self.pending_tx.len() >= PENDING_TX_CAP {
+                break;
+            }
             self.pending_tx.push_front(p);
         }
+    }
+}
+
+fn to_smol_ip(ip: IpAddr) -> IpAddress {
+    match ip {
+        IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from(v4.octets())),
+        IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from(v6.octets())),
+    }
+}
+
+fn from_smol_ip(ip: IpAddress) -> IpAddr {
+    match ip {
+        IpAddress::Ipv4(v4) => IpAddr::V4(Ipv4Addr::from(v4.octets())),
+        IpAddress::Ipv6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(v6.octets())),
     }
 }
 
@@ -628,6 +834,60 @@ mod tests {
         pkt[13] = 0x50;
         pkt[33] = 0x10; // ACK
         assert!(!parse_tcp_packet(&pkt).unwrap().4);
+    }
+
+    #[test]
+    fn mixed_stack_udp_roundtrip() {
+        // mixed 栈：UDP 进 smoltcp socket 终止，回包也由 socket 发出。
+        let mut stack = TcpStack::with_mixed_udp(-1, true);
+        let pkt = crate::tun::build_ipv4_udp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            53000,
+            Ipv4Addr::new(8, 8, 8, 8),
+            53,
+            b"dns-query",
+        );
+        assert!(stack.feed_packet(&pkt), "mixed 栈应消费 UDP 包");
+        stack.poll_for_test();
+        let dgs = stack.take_udp_datagrams();
+        assert_eq!(dgs.len(), 1);
+        assert_eq!(dgs[0].src, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(dgs[0].sport, 53000);
+        assert_eq!(dgs[0].dst, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert_eq!(dgs[0].dport, 53);
+        assert_eq!(dgs[0].data, b"dns-query");
+
+        assert!(stack.send_udp(
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            53000,
+            b"dns-response",
+        ));
+        let out = stack.poll_for_test();
+        assert_eq!(out.len(), 1);
+        let ip = crate::tun::parse_ip_packet(&out[0]).unwrap();
+        assert_eq!(ip.proto, 17);
+        assert_eq!(ip.src, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert_eq!(ip.dst, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let (sport, dport, data) = crate::tun::parse_udp(&ip.payload).unwrap();
+        assert_eq!((sport, dport), (53, 53000));
+        assert_eq!(data, b"dns-response");
+    }
+
+    #[test]
+    fn direct_stack_does_not_consume_udp() {
+        // mips/system（直通）：UDP 不进协议栈，feed 返回 false 交直通转发。
+        let mut stack = TcpStack::new(-1);
+        let pkt = crate::tun::build_ipv4_udp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            53000,
+            Ipv4Addr::new(8, 8, 8, 8),
+            53,
+            b"dns-query",
+        );
+        assert!(!stack.feed_packet(&pkt));
+        assert!(stack.take_udp_datagrams().is_empty());
     }
 
     #[test]

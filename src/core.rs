@@ -319,10 +319,10 @@ pub struct ConnInfo {
 /// 节点/组/provider 的共享状态：provider 刷新线程与 Core 共用同一份，
 /// proxies/groups 成员以 RwLock 保护，解析时克隆快照避免持锁跨 await。
 struct SharedState {
-    proxies: RwLock<HashMap<String, Proxy>>,
-    order: RwLock<Vec<String>>,
-    expanded: RwLock<HashMap<String, Vec<String>>>,
-    dialers: RwLock<HashMap<String, String>>,
+    proxies: RwLock<Arc<HashMap<String, Proxy>>>,
+    order: RwLock<Arc<Vec<String>>>,
+    expanded: RwLock<Arc<HashMap<String, Vec<String>>>>,
+    dialers: RwLock<Arc<HashMap<String, String>>>,
     providers: RwLock<HashMap<String, ProviderState>>,
     base_proxies: HashMap<String, Proxy>,
     base_order: Vec<String>,
@@ -404,25 +404,32 @@ impl SharedState {
             expanded.insert("GLOBAL".to_string(), members);
         }
         if let Ok(mut guard) = self.proxies.write() {
-            *guard = proxies;
+            *guard = Arc::new(proxies);
         }
         if let Ok(mut guard) = self.order.write() {
-            *guard = order;
+            *guard = Arc::new(order);
         }
         if let Ok(mut guard) = self.dialers.write() {
-            *guard = dialers;
+            *guard = Arc::new(dialers);
         }
         if let Ok(mut guard) = self.expanded.write() {
-            *guard = expanded;
+            *guard = Arc::new(expanded);
         }
     }
 
-    fn proxies_snapshot(&self) -> HashMap<String, Proxy> {
-        self.proxies.read().map(|m| m.clone()).unwrap_or_default()
+    /// Arc 快照：每连接只增引用计数，不再整表克隆节点/展开成员。
+    fn proxies_snapshot(&self) -> Arc<HashMap<String, Proxy>> {
+        self.proxies
+            .read()
+            .map(|m| Arc::clone(&m))
+            .unwrap_or_default()
     }
 
-    fn expanded_snapshot(&self) -> HashMap<String, Vec<String>> {
-        self.expanded.read().map(|m| m.clone()).unwrap_or_default()
+    fn expanded_snapshot(&self) -> Arc<HashMap<String, Vec<String>>> {
+        self.expanded
+            .read()
+            .map(|m| Arc::clone(&m))
+            .unwrap_or_default()
     }
 
     fn expanded_members(&self, group: &str) -> Vec<String> {
@@ -449,7 +456,7 @@ impl SharedState {
     ) -> anyhow::Result<Resolved> {
         let proxies = self.proxies_snapshot();
         let expanded = self.expanded_snapshot();
-        let dialers = self.dialers.read().map(|m| m.clone()).unwrap_or_default();
+        let dialers = self.dialers.read().map(|m| Arc::clone(&m)).unwrap_or_default();
         let pick = PickContext {
             host,
             health,
@@ -983,10 +990,10 @@ impl Core {
             );
         }
         let shared = Arc::new(SharedState {
-            proxies: RwLock::new(HashMap::new()),
-            order: RwLock::new(Vec::new()),
-            expanded: RwLock::new(HashMap::new()),
-            dialers: RwLock::new(HashMap::new()),
+            proxies: RwLock::new(Arc::new(HashMap::new())),
+            order: RwLock::new(Arc::new(Vec::new())),
+            expanded: RwLock::new(Arc::new(HashMap::new())),
+            dialers: RwLock::new(Arc::new(HashMap::new())),
             providers: RwLock::new(HashMap::new()),
             base_proxies,
             base_order,
@@ -1466,7 +1473,21 @@ impl Core {
         inbound: &str,
         in_port: u16,
     ) -> anyhow::Result<()> {
-        let src_ip = client.peer_addr().ok().map(|a| a.ip());
+        self.handle_inbound_src(target, client, inbound, in_port, None)
+            .await
+    }
+
+    /// 同 handle_inbound，但可指定真实源 IP（system 栈 accept 到的
+    /// peer 是合成地址，连接列表里应显示原始源）。
+    pub async fn handle_inbound_src(
+        &self,
+        target: Target,
+        client: TcpStream,
+        inbound: &str,
+        in_port: u16,
+        src_override: Option<std::net::IpAddr>,
+    ) -> anyhow::Result<()> {
+        let src_ip = src_override.or_else(|| client.peer_addr().ok().map(|a| a.ip()));
         let mut meta = ConnMeta {
             src_ip,
             in_port: Some(in_port),
@@ -1658,7 +1679,7 @@ impl Core {
             .read()
             .map(|o| o.clone())
             .unwrap_or_default();
-        for name in &order {
+        for name in order.iter() {
             if let Some(p) = proxies.get(name) {
                 map.insert(name.clone(), self.node_json(name, p));
             }

@@ -291,7 +291,7 @@ pub async fn spawn_udp_session(
     target: Target,
     sink: UdpSink,
     wrap_response: WrapResponse,
-) -> anyhow::Result<mpsc::UnboundedSender<Vec<u8>>> {
+) -> anyhow::Result<mpsc::Sender<Vec<u8>>> {
     let target_ip = crate::config::resolve_host(&target.host).await?;
     let tcp = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     let stream = handshake(tcp, &node, &target, true).await?;
@@ -316,7 +316,7 @@ pub async fn spawn_udp_session(
             }
         }
     });
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
         while let Some(payload) = rx.recv().await {
             let frame = encode_udp_frame(target_ip, target.port, &payload);
@@ -527,7 +527,7 @@ mod tests {
         });
         let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
         let tx = spawn_udp_session(node, target, sink, wrap).await.unwrap();
-        tx.send(b"query".to_vec()).unwrap();
+        tx.try_send(b"query".to_vec()).unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx_done.recv())
             .await
             .unwrap()

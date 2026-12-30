@@ -1,7 +1,33 @@
 //! dance-rs CLI：兼容 App 外部内核契约 `-d <dir> -f <yaml>` 与 `-v`。
 
+/// SIGTERM/SIGINT 清理：eBPF cgroup 程序 attach 后不随进程退出自动
+/// detach（挂载持有引用），不处理信号直接被杀会留下重定向指向已死的
+/// tproxy 端口、全机断网。主线程先阻塞信号（子线程继承掩码），专用
+/// 线程 sigwait 收到后 detach eBPF 再退出。kill -9 仍无法清理，
+/// 下次 eBPF 启动 attach 会替换旧程序。
+#[cfg(unix)]
+fn spawn_signal_cleanup() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig: libc::c_int = 0;
+            if libc::sigwait(&set, &mut sig) == 0 {
+                tracing::info!("received signal {sig}, detaching eBPF and exiting");
+                dance_rs::ebpf::stop();
+                std::process::exit(0);
+            }
+        });
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     dance_rs::logs::init_tracing();
+    #[cfg(unix)]
+    spawn_signal_cleanup();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-v" || a == "--version") {

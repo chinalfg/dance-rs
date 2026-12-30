@@ -24,7 +24,7 @@ enum Upstream {
         dest: SocketAddr,
     },
     Proxied {
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
     },
 }
 
@@ -36,6 +36,17 @@ struct Session {
     target: (String, u16),
     upstream: Upstream,
     last_used: Instant,
+    /// 回包任务句柄：会话过期/被替换/清空时 abort，
+    /// 不让任务和 65KB 缓冲在会话表删掉后还长期挂着。
+    recv_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Session {
+    fn abort_recv(&self) {
+        if let Some(h) = &self.recv_task {
+            h.abort();
+        }
+    }
 }
 
 /// UDP 会话表：按客户端地址隔离上游 socket，保证回包准确投递。
@@ -68,7 +79,13 @@ impl UdpSessions {
         let tkey = (target.host.clone(), target.port);
         {
             let mut map = self.map.lock().await;
-            map.retain(|_, s| s.last_used.elapsed() < SESSION_IDLE);
+            map.retain(|_, s| {
+                let keep = s.last_used.elapsed() < SESSION_IDLE;
+                if !keep {
+                    s.abort_recv();
+                }
+                keep
+            });
             if let Some(s) = map.get_mut(&key) {
                 if s.target == tkey {
                     s.last_used = Instant::now();
@@ -78,7 +95,7 @@ impl UdpSessions {
                             Ok(())
                         }
                         Upstream::Proxied { tx } => {
-                            tx.send(payload.to_vec()).ok();
+                            let _ = tx.try_send(payload.to_vec());
                             Ok(())
                         }
                     };
@@ -88,6 +105,7 @@ impl UdpSessions {
 
         let proxy = core.select_proxy_for(target, None).await?;
         let wrap: WrapResponse = Arc::new(wrap_response);
+        let mut recv_task: Option<tokio::task::AbortHandle> = None;
         let upstream = match &proxy {
             Proxy::Direct { .. } | Proxy::Dns { .. } => {
                 let ip = resolve_host(&target.host).await?;
@@ -95,16 +113,24 @@ impl UdpSessions {
                 let upstream = Arc::new(crate::net::bind_udp_for(dest).await?);
                 let up = upstream.clone();
                 let t = target.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
                     loop {
-                        let (n, _) = match up.recv_from(&mut buf).await {
-                            Ok(v) => v,
-                            Err(_) => break,
+                        // 空闲超时自回收：会话表只在下次 send 时清理，
+                        // 任务不能靠它，60 秒没回包就退出释放 socket/缓冲。
+                        let (n, _) = match tokio::time::timeout(
+                            SESSION_IDLE,
+                            up.recv_from(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(v)) => v,
+                            _ => break,
                         };
                         sink(wrap(&buf[..n], &t));
                     }
                 });
+                recv_task = Some(handle.abort_handle());
                 Upstream::Direct { upstream, dest }
             }
             other => match proxy::spawn_proxy_session(
@@ -127,14 +153,17 @@ impl UdpSessions {
 
         let (direct, proxied) = {
             let mut map = self.map.lock().await;
-            map.insert(
+            if let Some(old) = map.insert(
                 key,
                 Session {
                     target: tkey,
                     upstream,
                     last_used: Instant::now(),
+                    recv_task,
                 },
-            );
+            ) {
+                old.abort_recv();
+            }
             match map.get(&key).map(|s| &s.upstream) {
                 Some(Upstream::Direct { upstream, dest }) => {
                     (Some((upstream.clone(), *dest)), None)
@@ -146,12 +175,16 @@ impl UdpSessions {
         if let Some((upstream, dest)) = direct {
             upstream.send_to(payload, dest).await?;
         } else if let Some(tx) = proxied {
-            tx.send(payload.to_vec()).ok();
+            let _ = tx.try_send(payload.to_vec());
         }
         Ok(())
     }
 
     pub async fn clear(&self) {
-        self.map.lock().await.clear();
+        let mut map = self.map.lock().await;
+        for s in map.values() {
+            s.abort_recv();
+        }
+        map.clear();
     }
 }

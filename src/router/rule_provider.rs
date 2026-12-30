@@ -505,7 +505,7 @@ pub fn parse_provider_bytes(
 /// 规则集仓库：供 Router 查询 RULE-SET。
 #[derive(Default)]
 pub struct RuleProviderStore {
-    sets: RwLock<HashMap<String, RuleSetData>>,
+    sets: RwLock<HashMap<String, Arc<RuleSetData>>>,
 }
 
 impl RuleProviderStore {
@@ -514,7 +514,10 @@ impl RuleProviderStore {
     }
 
     pub fn insert(&self, name: &str, data: RuleSetData) {
-        self.sets.write().unwrap().insert(name.to_string(), data);
+        self.sets
+            .write()
+            .unwrap()
+            .insert(name.to_string(), Arc::new(data));
     }
 
     pub fn len(&self) -> usize {

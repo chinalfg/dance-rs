@@ -98,8 +98,9 @@ pub async fn spawn_proxy_session(
     target: Target,
     sink: UdpSink,
     wrap_response: WrapResponse,
-) -> anyhow::Result<mpsc::UnboundedSender<Vec<u8>>> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+) -> anyhow::Result<mpsc::Sender<Vec<u8>>> {
+    // 有界通道：上游慢时丢 UDP 包，不无界堆积涨内存。
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     match proxy {
         Proxy::Socks5 {
             server,
@@ -115,7 +116,7 @@ pub async fn spawn_proxy_session(
             let t = target.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
-                while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                     if n < 10 {
                         continue;
                     }
@@ -174,7 +175,7 @@ pub async fn spawn_proxy_session(
                 let t = target.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
-                    while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                    while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                         match recv_session.decode(&buf[..n]) {
                             Ok((_src, payload)) => sink(wrap_response(&payload, &t)),
                             Err(e) => tracing::debug!("ss2022 udp decode failed: {e:#}"),
@@ -206,7 +207,7 @@ pub async fn spawn_proxy_session(
                 let recv_key = master_key.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
-                    while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
+                    while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_secs(60), recv_udp.recv_from(&mut buf)).await {
                         if n <= kind.key_len() + kind.tag_len() + 7 {
                             continue;
                         }
@@ -490,7 +491,7 @@ fn spawn_packet_session<U>(
     target: Target,
     sink: UdpSink,
     wrap_response: WrapResponse,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
 ) where
     U: PacketUdp + Send + 'static,
 {
@@ -751,7 +752,7 @@ mod tests {
         });
         let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
         let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
-        tx.send(b"ping".to_vec()).unwrap();
+        tx.try_send(b"ping".to_vec()).unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx_done.recv())
             .await
             .unwrap()
@@ -779,7 +780,7 @@ mod tests {
         });
         let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
         let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
-        tx.send(b"ping-udp".to_vec()).unwrap();
+        tx.try_send(b"ping-udp".to_vec()).unwrap();
         let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
             .await
             .unwrap()
@@ -801,7 +802,7 @@ mod tests {
         });
         let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
         let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
-        tx.send(b"hello-udp".to_vec()).unwrap();
+        tx.try_send(b"hello-udp".to_vec()).unwrap();
         let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
             .await
             .unwrap()

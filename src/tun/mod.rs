@@ -1,6 +1,44 @@
 //! TUN 设备接入：接管 Android VpnService 的 fd，用户态 TCP/IP 栈 + UDP/DNS 转发。
+//!
+//! TUN 栈（`tun.stack`）：
+//! - `mips`（默认）：TCP 进 smoltcp 终止，UDP 直通转发（手工拼回包）。
+//! - `mixed`：TCP 进 smoltcp 终止，UDP 也进同一个 smoltcp Interface 用
+//!   UDP socket 终止（校验/分发/回包源地址都由协议栈处理），不再直通拼包。
+//! - `system`：TCP 不进用户态栈，NAT 改写头部后交给手机内核终止
+//!   （见 `system` 模块），UDP 直通转发。
 
+/// TUN 栈种类，由 `tun.stack` 决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunStackKind {
+    /// TCP smoltcp + UDP 直通（mips/未知值）。
+    Direct,
+    /// TCP smoltcp + UDP smoltcp socket（mixed）。
+    Mixed,
+    /// TCP 内核终止（NAT 改写）+ UDP 直通（system；旧 gvisor 已由 system 替换）。
+    System,
+}
+
+impl TunStackKind {
+    pub fn from_config(stack: Option<&str>) -> Self {
+        match stack.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("mixed") => Self::Mixed,
+            Some("system") | Some("gvisor") => Self::System, // gvisor 已由 system 替换
+            _ => Self::Direct,
+        }
+    }
+}
+
+pub mod system;
 pub mod tcp;
+
+/// 从 TUN 配置解析接口地址（去掉 CIDR 前缀），供 system 栈绑定监听。
+pub fn tun_addresses(cfg: &crate::config::TunConfig) -> Vec<IpAddr> {
+    cfg.inet4_address
+        .iter()
+        .chain(cfg.inet6_address.iter())
+        .filter_map(|a| a.split('/').next().and_then(|h| h.trim().parse().ok()))
+        .collect()
+}
 
 use std::fs::File;
 use std::io;
@@ -191,6 +229,8 @@ pub fn attach(
     fd: RawFd,
     core: Arc<Core>,
     mut shutdown: watch::Receiver<bool>,
+    kind: TunStackKind,
+    tun_addrs: Vec<IpAddr>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     // dup 一份，避免 Rust 与 Android 双重 close。
     let dup_fd = unsafe { libc::dup(fd) };
@@ -202,7 +242,7 @@ pub fn attach(
     if flags >= 0 {
         unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     }
-    tracing::info!("TUN attached, fd={dup_fd}");
+    tracing::info!("TUN attached, fd={dup_fd}, stack={kind:?}");
 
     let handle = tokio::spawn(async move {
         #[allow(deprecated)]
@@ -214,6 +254,10 @@ pub fn attach(
             }
         };
         let writer = Arc::new(async_fd);
+        // mixed 栈 UDP 回包通道：worker 把回包 payload 送回 TUN 循环，
+        // 由 smoltcp UDP socket 发出（源地址 = 原目标）。
+        let (mixed_resp_tx, mut mixed_resp_rx) =
+            mpsc::channel::<(IpAddr, u16, IpAddr, u16, Vec<u8>)>(256);
         // UDP/QUIC 与 DNS 处理放到独立 worker，避免慢查询/建连阻塞 TUN 主循环。
         let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(256);
         let udp_rx = Arc::new(tokio::sync::Mutex::new(udp_rx));
@@ -232,7 +276,27 @@ pub fn attach(
                 }
             });
         }
-        let mut stack = tcp::TcpStack::new(dup_fd);
+        let mut stack = tcp::TcpStack::with_mixed_udp(dup_fd, kind == TunStackKind::Mixed);
+        // system 栈：绑 TUN 地址监听，TCP 改写后交内核终止；绑不上回退直通栈。
+        let system_stack = if kind == TunStackKind::System {
+            let addrs = if tun_addrs.is_empty() {
+                vec![
+                    IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
+                    "fdfe:dcba:9876::1".parse().unwrap(),
+                ]
+            } else {
+                tun_addrs
+            };
+            match system::SystemStack::start(&addrs, core.clone()) {
+                Some(s) => Some(s),
+                None => {
+                    tracing::warn!("TUN system stack unavailable, falling back to mips");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         let mut buf = vec![0u8; 65535];
         loop {
@@ -246,6 +310,15 @@ pub fn attach(
                     let packets = stack.poll(&core);
                     let left = flush_packets(&writer, packets);
                     stack.requeue_tx(left);
+                    dispatch_mixed_udp(&mut stack, &core, &mixed_resp_tx);
+                }
+                // mixed 栈 UDP 回包：进 smoltcp UDP socket 再 poll 发出。
+                Some((dst, dport, client, sport, payload)) = mixed_resp_rx.recv() => {
+                    stack.send_udp(dst, dport, client, sport, &payload);
+                    let packets = stack.poll(&core);
+                    let left = flush_packets(&writer, packets);
+                    stack.requeue_tx(left);
+                    dispatch_mixed_udp(&mut stack, &core, &mixed_resp_tx);
                 }
                 readable = writer.readable() => {
                     let mut guard = match readable {
@@ -263,11 +336,30 @@ pub fn attach(
                         break;
                     }
                     let raw = &buf[..n];
-                    if stack.feed_packet(raw) {
-                        // TCP 包：立即 poll 一次，尽快发出 SYN-ACK / ACK。
+                    // system 栈先接管 TCP：改写后写回 TUN 交内核 / 反向还原回包。
+                    let mut consumed = false;
+                    if let Some(sys) = &system_stack {
+                        match sys.process(raw) {
+                            system::SystemAction::Write(pkt) => {
+                                let left = flush_packets(&writer, vec![pkt]);
+                                if !left.is_empty() {
+                                    // EAGAIN 时丢弃，TCP 靠重传恢复。
+                                    tracing::debug!("TUN system stack write EAGAIN, packet dropped");
+                                }
+                                consumed = true;
+                            }
+                            system::SystemAction::Drop => consumed = true,
+                            system::SystemAction::Pass => {}
+                        }
+                    }
+                    if consumed {
+                        // 已由 system 栈处理
+                    } else if stack.feed_packet(raw) {
+                        // TCP（或 mixed 栈 UDP）包：立即 poll，尽快发出 SYN-ACK / ACK / 数据报。
                         let packets = stack.poll(&core);
                         let left = flush_packets(&writer, packets);
                         stack.requeue_tx(left);
+                        dispatch_mixed_udp(&mut stack, &core, &mixed_resp_tx);
                     } else if let Some(ip) = parse_ip_packet(raw) {
                         if ip.proto == 17 {
                             // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
@@ -312,11 +404,30 @@ fn flush_packets(writer: &Arc<AsyncFd<File>>, packets: Vec<Vec<u8>>) -> Vec<Vec<
     left
 }
 
-async fn handle_packet(
-    raw: &[u8],
-    writer: &Arc<AsyncFd<File>>,
+/// mixed 栈：把 smoltcp UDP socket 收到的全部数据报派给 worker 转发，
+/// 回包经通道送回 TUN 循环、再由 UDP socket 发出。
+fn dispatch_mixed_udp(
+    stack: &mut tcp::TcpStack,
     core: &Arc<Core>,
+    resp_tx: &mpsc::Sender<(IpAddr, u16, IpAddr, u16, Vec<u8>)>,
 ) {
+    if !stack.mixed_udp() {
+        return;
+    }
+    for dg in stack.take_udp_datagrams() {
+        let core = core.clone();
+        let resp_tx = resp_tx.clone();
+        let (src, sport, dst, dport) = (dg.src, dg.sport, dg.dst, dg.dport);
+        let respond: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |payload| {
+            let _ = resp_tx.try_send((dst, dport, src, sport, payload));
+        });
+        tokio::spawn(async move {
+            handle_udp_datagram(src, sport, dst, dport, &dg.data, respond, &core).await;
+        });
+    }
+}
+
+async fn handle_packet(raw: &[u8], writer: &Arc<AsyncFd<File>>, core: &Arc<Core>) {
     let Some(pkt) = parse_ip_packet(raw) else {
         return;
     };
@@ -327,22 +438,51 @@ async fn handle_packet(
     let Some((sport, dport, data)) = parse_udp(&pkt.payload) else {
         return;
     };
+    let data = data.to_vec();
+    // 直通栈回包：手工拼 IP+UDP 包写回 TUN，五元组与请求对称。
+    let (src_ip, dest_ip) = (pkt.src, pkt.dst);
+    let writer = writer.clone();
+    let respond: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |payload| {
+        let out = match (src_ip, dest_ip) {
+            (IpAddr::V4(client), IpAddr::V4(dest)) => {
+                build_ipv4_udp(dest, dport, client, sport, &payload)
+            }
+            (IpAddr::V6(client), IpAddr::V6(dest)) => {
+                build_ipv6_udp(dest, dport, client, sport, &payload)
+            }
+            _ => return,
+        };
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            write_tun_packet(&writer, out).await;
+        });
+    });
+    handle_udp_datagram(pkt.src, sport, pkt.dst, dport, &data, respond, core).await;
+}
 
+/// UDP 数据报转发（直通栈与 mixed 栈共用）：DNS 劫持、fake-ip 还原、会话发送。
+/// `respond` 只收回包 payload，封装方式由调用方决定。
+async fn handle_udp_datagram(
+    src: IpAddr,
+    sport: u16,
+    dst: IpAddr,
+    dport: u16,
+    data: &[u8],
+    respond: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    core: &Arc<Core>,
+) {
+    if !matches!(
+        (src, dst),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    ) {
+        return;
+    }
     // DNS 劫持：TUN 内任何发往 :53 的请求都交给内置 DNS（fake-ip / 上游转发），
     // 否则 172.19.0.2 / fdfe:dcba:9876::2 这类虚拟 DNS 地址会被当成普通目标直连而失败。
     if dport == 53 {
         if let Some(state) = core.dns_state.as_ref() {
             if let Some(resp) = state.handle(data).await {
-                let out = match (pkt.src, pkt.dst) {
-                    (IpAddr::V4(src), IpAddr::V4(dst)) => {
-                        build_ipv4_udp(dst, dport, src, sport, &resp)
-                    }
-                    (IpAddr::V6(src), IpAddr::V6(dst)) => {
-                        build_ipv6_udp(dst, dport, src, sport, &resp)
-                    }
-                    _ => return,
-                };
-                write_tun_packet(writer, out).await;
+                respond(resp);
                 return;
             }
         }
@@ -352,44 +492,36 @@ async fn handle_packet(
     let host = core
         .dns_state
         .as_ref()
-        .and_then(|s| s.resolve_fake(pkt.dst))
-        .unwrap_or_else(|| pkt.dst.to_string());
+        .and_then(|s| s.resolve_fake(dst))
+        .unwrap_or_else(|| dst.to_string());
     let target = Target { host, port: dport };
 
-    // 回包封装：五元组与请求对称，确保系统能匹配到客户端连接。
-    let (src_ip, dest_ip) = (pkt.src, pkt.dst);
-    if !matches!(
-        (src_ip, dest_ip),
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-    ) {
-        return;
-    }
-    let w = writer.clone();
-    let sink: crate::udp::UdpSink = Arc::new(move |raw| {
-        let w = w.clone();
-        tokio::spawn(async move {
-            write_tun_packet(&w, raw).await;
-        });
-    });
-    let wrap = move |resp: &[u8], _t: &Target| match (src_ip, dest_ip) {
-        (IpAddr::V4(client), IpAddr::V4(dest)) => {
-            build_ipv4_udp(dest, dport, client, sport, resp)
-        }
-        (IpAddr::V6(client), IpAddr::V6(dest)) => {
-            build_ipv6_udp(dest, dport, client, sport, resp)
-        }
-        _ => Vec::new(),
+    let sink: crate::udp::UdpSink = {
+        let respond = respond.clone();
+        Arc::new(move |raw| respond(raw))
     };
-    let key = SocketAddr::new(src_ip, sport);
+    let wrap = move |resp: &[u8], _t: &Target| resp.to_vec();
+    let key = SocketAddr::new(src, sport);
     let _ = core
         .udp_sessions
-        .send(&core, key, sink, &target, data, wrap)
+        .send(core, key, sink, &target, data, wrap)
         .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_kind_from_config() {
+        assert_eq!(TunStackKind::from_config(Some("mixed")), TunStackKind::Mixed);
+        assert_eq!(TunStackKind::from_config(Some(" Mixed ")), TunStackKind::Mixed);
+        assert_eq!(TunStackKind::from_config(Some("mips")), TunStackKind::Direct);
+        assert_eq!(TunStackKind::from_config(Some("gvisor")), TunStackKind::System);
+        assert_eq!(TunStackKind::from_config(Some("system")), TunStackKind::System);
+        assert_eq!(TunStackKind::from_config(Some(" System ")), TunStackKind::System);
+        assert_eq!(TunStackKind::from_config(None), TunStackKind::Direct);
+    }
 
     #[test]
     fn ipv4_udp_roundtrip() {

@@ -161,11 +161,19 @@ pub(crate) fn push_config_warning(msg: String) {
 #[serde(default)]
 pub struct TunConfig {
     pub enable: bool,
-    /// TUN 协议栈（system/gvisor/mixed/mips 等，记录供 /configs 返回）。
+    /// TUN 协议栈：mixed = TCP+UDP 都进 smoltcp；system = TCP 交内核终止
+    /// （NAT 改写）、UDP 直通；mips/其它 = TCP 进 smoltcp、UDP 直通。旧 gvisor 按 system。
+    /// 转发。ebpf 触发 eBPF 重定向。供 /configs 回显。
     #[serde(default)]
     pub stack: Option<String>,
     #[serde(alias = "file-descriptor")]
     pub file_descriptor: Option<i32>,
+    /// TUN 接口 IPv4 地址（CIDR），system 栈监听绑定用。
+    #[serde(alias = "inet4-address", default)]
+    pub inet4_address: Vec<String>,
+    /// TUN 接口 IPv6 地址（CIDR），system 栈监听绑定用。
+    #[serde(alias = "inet6-address", default)]
+    pub inet6_address: Vec<String>,
     #[serde(default)]
     pub mtu: Option<usize>,
     #[serde(default)]

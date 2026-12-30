@@ -31,6 +31,8 @@ use tokio::sync::watch;
 struct RuntimeState {
     shutdown: watch::Sender<bool>,
     tun_shutdown: Option<watch::Sender<bool>>,
+    tun_kind: tun::TunStackKind,
+    tun_addrs: Vec<std::net::IpAddr>,
     rt: Arc<tokio::runtime::Runtime>,
     core: Arc<core::Core>,
     thread: std::thread::JoinHandle<()>,
@@ -209,6 +211,10 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
     let controller = cfg.external_controller.clone();
     let secret = cfg.secret.clone();
     let tun_fd = cfg.tun.as_ref().and_then(|t| t.enable.then_some(t.file_descriptor)).flatten();
+    let tun_kind = tun::TunStackKind::from_config(
+        cfg.tun.as_ref().and_then(|t| t.stack.as_deref()),
+    );
+    let tun_addrs = cfg.tun.as_ref().map(tun::tun_addresses).unwrap_or_default();
     let dns_cfg = cfg.dns.clone();
 
     let rt = build_runtime()?;
@@ -250,7 +256,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
 
         if let Some(fd) = tun_fd {
             let (tun_tx, tun_rx) = watch::channel(false);
-            tun::attach(fd, core.clone(), tun_rx)?;
+            tun::attach(fd, core.clone(), tun_rx, tun_kind, tun_addrs)?;
             // 保持 tun_tx 存活直到进程退出
             std::mem::forget(tun_tx);
         }
@@ -285,6 +291,10 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
         None
     };
     let cfg_for_tproxy = cfg.clone();
+    let tun_kind = tun::TunStackKind::from_config(
+        cfg.tun.as_ref().and_then(|t| t.stack.as_deref()),
+    );
+    let tun_addrs = cfg.tun.as_ref().map(tun::tun_addresses).unwrap_or_default();
     let core = Arc::new(core::Core::new(cfg, dns_state));
     if let Some(state) = &core.dns_state {
         state.set_core(Arc::downgrade(&core));
@@ -315,6 +325,8 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(RuntimeState {
         shutdown,
         tun_shutdown: None,
+        tun_kind,
+        tun_addrs,
         rt,
         core,
         thread,
@@ -329,7 +341,7 @@ fn attach_tun_inner(fd: i32) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("core not running"))?;
     let (tx, rx) = watch::channel(false);
     let _enter = state.rt.enter();
-    tun::attach(fd, state.core.clone(), rx)?;
+    tun::attach(fd, state.core.clone(), rx, state.tun_kind, state.tun_addrs.clone())?;
     drop(_enter);
     state.tun_shutdown = Some(tx);
     Ok(())
